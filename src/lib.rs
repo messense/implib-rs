@@ -10,8 +10,6 @@ mod gnu;
 #[cfg(feature = "msvc")]
 mod msvc;
 
-#[cfg(feature = "gnu")]
-use self::gnu::GnuImportLibrary;
 #[cfg(feature = "msvc")]
 use self::msvc::MsvcImportLibrary;
 #[cfg(any(feature = "msvc", feature = "gnu"))]
@@ -136,7 +134,7 @@ impl ImportLibrary {
                 "MSVC import library unsupported, enable 'msvc' feature to use it",
             )),
             #[cfg(feature = "gnu")]
-            Flavor::Gnu => GnuImportLibrary::new(self.def, self.machine).write_to(writer),
+            Flavor::Gnu => gnu::write_import_library(&self.def, self.machine, writer),
             #[cfg(not(feature = "gnu"))]
             Flavor::Gnu => Err(Error::new(
                 std::io::ErrorKind::Unsupported,
