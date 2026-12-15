@@ -51,7 +51,7 @@ pub struct ImportLibrary {
     native_def: Option<ModuleDef>,
     machine: MachineType,
     flavor: Flavor,
-    #[cfg(feature = "gnu")]
+    #[cfg_attr(not(feature = "gnu"), allow(dead_code))]
     gnu_import_id: Option<u128>,
 }
 
@@ -115,7 +115,6 @@ impl ImportLibrary {
             native_def,
             machine,
             flavor,
-            #[cfg(feature = "gnu")]
             gnu_import_id: None,
         }
     }
@@ -130,7 +129,6 @@ impl ImportLibrary {
     /// inputs such as the producer identity and the DLL name.
     ///
     /// The DLL name and exported symbols are unchanged. MSVC ignores this option.
-    #[cfg(feature = "gnu")]
     #[must_use]
     pub fn with_gnu_import_id(mut self, id: u128) -> Self {
         self.gnu_import_id = Some(id);
