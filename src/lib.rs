@@ -51,6 +51,8 @@ pub struct ImportLibrary {
     native_def: Option<ModuleDef>,
     machine: MachineType,
     flavor: Flavor,
+    #[cfg(feature = "gnu")]
+    gnu_import_id: Option<u128>,
 }
 
 #[cfg(any(feature = "msvc", feature = "gnu"))]
@@ -113,7 +115,26 @@ impl ImportLibrary {
             native_def,
             machine,
             flavor,
+            #[cfg(feature = "gnu")]
+            gnu_import_id: None,
         }
+    }
+
+    /// Give a GNU import library distinct internal symbols and archive member names.
+    ///
+    /// By default these names derive from the DLL name. When linking multiple
+    /// import libraries for the same DLL, a linker can bind an import to a
+    /// different library's descriptor and omit it from the final import table.
+    /// Assign a distinct ID to each library in the link, even when two libraries
+    /// list identical exports. For reproducible builds, derive it from stable
+    /// inputs such as the producer identity and the DLL name.
+    ///
+    /// The DLL name and exported symbols are unchanged. MSVC ignores this option.
+    #[cfg(feature = "gnu")]
+    #[must_use]
+    pub fn with_gnu_import_id(mut self, id: u128) -> Self {
+        self.gnu_import_id = Some(id);
+        self
     }
 
     /// Get import library name
@@ -134,7 +155,9 @@ impl ImportLibrary {
                 "MSVC import library unsupported, enable 'msvc' feature to use it",
             )),
             #[cfg(feature = "gnu")]
-            Flavor::Gnu => gnu::write_import_library(&self.def, self.machine, writer),
+            Flavor::Gnu => {
+                gnu::write_import_library(&self.def, self.machine, self.gnu_import_id, writer)
+            }
             #[cfg(not(feature = "gnu"))]
             Flavor::Gnu => Err(Error::new(
                 std::io::ErrorKind::Unsupported,

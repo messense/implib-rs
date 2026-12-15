@@ -130,3 +130,66 @@ fn i386_export_names() {
         );
     }
 }
+
+#[test]
+fn independent_import_libraries() {
+    use object::ObjectSymbol;
+    use std::collections::BTreeSet;
+
+    let lib = ImportLibrary::new(
+        "LIBRARY foo.dll\nEXPORTS\nfirst\nsecond\n",
+        MachineType::AMD64,
+        Flavor::Gnu,
+    )
+    .unwrap();
+    let archives = [1, (1 << 64) | 1].map(|id| {
+        let case = format!("import ID {id:#x}");
+        let bytes = archive_bytes(lib.clone().with_gnu_import_id(id), &case);
+        (case, bytes)
+    });
+    let mut names = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    for (case, bytes) in &archives {
+        let mut defined = BTreeSet::new();
+        let mut referenced = BTreeSet::new();
+        let members = foo_dll_objects(bytes, case);
+        for (name, member) in members {
+            assert!(names.insert(name), "{case}: duplicate member {name}");
+            for symbol in member.symbols().filter(|s| s.is_global()) {
+                let symbol_name = symbol
+                    .name()
+                    .unwrap_or_else(|err| panic!("{name}: invalid symbol name: {err}"));
+                if symbol.is_undefined() {
+                    // Each selected import refers to the same descriptor.
+                    referenced.insert(symbol_name);
+                } else {
+                    assert!(
+                        defined.insert(symbol_name),
+                        "{name}: duplicate definition of {symbol_name}"
+                    );
+                }
+            }
+        }
+        for public in ["first", "__imp_first", "second", "__imp_second"] {
+            assert!(
+                defined.remove(public),
+                "{case}: missing {public} in {defined:?}"
+            );
+        }
+        assert_eq!(
+            defined, referenced,
+            "{case}: internal definitions and references differ"
+        );
+        assert_eq!(
+            defined.len(),
+            2,
+            "{case}: expected descriptor and DLL name, got {defined:?}"
+        );
+        for symbol in defined {
+            assert!(
+                symbols.insert(symbol),
+                "{case}: shared internal symbol {symbol}"
+            );
+        }
+    }
+}
