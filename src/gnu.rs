@@ -38,10 +38,9 @@ const ARM64_RELOCATIONS: [(u64, i64, RelocationType); 2] = [
     (4, 0, IMAGE_REL_ARM64_PAGEOFFSET_12L),
 ];
 
-#[derive(Debug)]
-struct ArchiveMember {
-    name: String,
-    data: Vec<u8>,
+fn archive_member(obj: Object<'_>, name: String) -> Result<NewArchiveMember<'static>, Error> {
+    let data = obj.write().map_err(|e| Error::other(e.to_string()))?;
+    Ok(NewArchiveMember::new(data, &DEFAULT_OBJECT_READER, name))
 }
 
 impl MachineType {
@@ -65,46 +64,24 @@ impl MachineType {
     }
 }
 
-/// GNU flavored Windows import library generator
-#[derive(Debug, Clone)]
-pub struct GnuImportLibrary {
-    def: ModuleDef,
+/// Write a GNU import library from exports normalized by ImportLibrary::from_defs.
+pub(super) fn write_import_library<W: Write + Seek>(
+    def: &ModuleDef,
     machine: MachineType,
-}
-
-impl GnuImportLibrary {
-    /// Create new import library generator from `ModuleDef`
-    pub fn new(mut def: ModuleDef, machine: MachineType) -> Self {
-        // If ext_name is set (if the "ext_name = name" syntax was used), overwrite
-        // name with ext_name and clear ext_name. When only creating an import
-        // library and not linking, the internal name is irrelevant.
-        for export in &mut def.exports {
-            if let Some(ext_name) = export.ext_name.take() {
-                export.name = ext_name;
-            }
-        }
-        // Skipped i386 handling
-        // See https://github.com/llvm/llvm-project/blob/09c2b7c35af8c4bad39f03e9f60df8bd07323028/llvm/lib/ToolDrivers/llvm-dlltool/DlltoolDriver.cpp#L197-L212
-        GnuImportLibrary { def, machine }
-    }
-
-    /// Write out the import library
-    pub fn write_to<W: Write + Seek>(&self, writer: &mut W) -> Result<(), Error> {
-        let mut members = Vec::new();
-        let mut factory = ObjectFactory::new(&self.def.import_name, self.machine)?;
-        for export in &self.def.exports {
-            members.push(factory.make_one(export)?);
-        }
-        members.push(factory.make_head()?);
-        members.push(factory.make_tail()?);
-        members.reverse();
-
-        let archive_members: Vec<NewArchiveMember> = members
-            .into_iter()
-            .map(|m| NewArchiveMember::new(m.data, &DEFAULT_OBJECT_READER, m.name))
-            .collect();
-        write_archive_to_stream(writer, &archive_members, ArchiveKind::Gnu, false, None)
-    }
+    writer: &mut W,
+) -> Result<(), Error> {
+    let factory = ObjectFactory::new(&def.import_name, machine)?;
+    // Number exports in definition order before reversing the archive, so
+    // the tail comes first, followed by the head and then the imports.
+    let members = def
+        .exports
+        .iter()
+        .enumerate()
+        .map(|(seq, export)| factory.make_one(seq, export))
+        .chain([factory.make_head(), factory.make_tail()])
+        .rev()
+        .collect::<Result<Vec<_>, _>>()?;
+    write_archive_to_stream(writer, &members, ArchiveKind::Gnu, false, None)
 }
 
 #[derive(Debug)]
@@ -112,7 +89,6 @@ struct ObjectFactory<'a> {
     machine: MachineType,
     import_name: &'a str,
     output_name: String,
-    seq: usize,
 }
 
 impl<'a> ObjectFactory<'a> {
@@ -127,7 +103,6 @@ impl<'a> ObjectFactory<'a> {
             machine,
             import_name,
             output_name: format!("{}.a", import_name),
-            seq: 0,
         })
     }
     fn make_relocation(
@@ -144,7 +119,7 @@ impl<'a> ObjectFactory<'a> {
             flags: object::RelocationFlags::Coff { typ: rel_kind },
         }
     }
-    fn make_head(&self) -> Result<ArchiveMember, Error> {
+    fn make_head(&self) -> Result<NewArchiveMember<'static>, Error> {
         let mut obj = Object::new(
             BinaryFormat::Coff,
             self.machine.to_arch(),
@@ -228,13 +203,10 @@ impl<'a> ObjectFactory<'a> {
         obj.append_section_data(id2, &[0; 20], 4);
         obj.add_relocation(id2, self.make_relocation(12, iname_sym_id, 0, img_rel))
             .map_err(|e| Error::other(e.to_string()))?;
-        Ok(ArchiveMember {
-            name: format!("{}_h.o", self.output_name.replace('.', "_")),
-            data: obj.write().map_err(|e| Error::other(e.to_string()))?,
-        })
+        archive_member(obj, format!("{}_h.o", self.output_name.replace('.', "_")))
     }
 
-    fn make_tail(&self) -> Result<ArchiveMember, Error> {
+    fn make_tail(&self) -> Result<NewArchiveMember<'static>, Error> {
         let mut obj = Object::new(
             BinaryFormat::Coff,
             self.machine.to_arch(),
@@ -306,15 +278,16 @@ impl<'a> ObjectFactory<'a> {
 
         let mut import_name_bytes = self.import_name.as_bytes().to_vec();
         import_name_bytes.push(b'\0');
-        obj.append_section_data(id7, &import_name_bytes, 4);
+        obj.set_section_data(id7, import_name_bytes, 4);
 
-        Ok(ArchiveMember {
-            name: format!("{}_t.o", self.output_name.replace('.', "_")),
-            data: obj.write().map_err(|e| Error::other(e.to_string()))?,
-        })
+        archive_member(obj, format!("{}_t.o", self.output_name.replace('.', "_")))
     }
 
-    fn make_one(&mut self, export: &ShortExport) -> Result<ArchiveMember, Error> {
+    fn make_one(
+        &self,
+        seq: usize,
+        export: &ShortExport,
+    ) -> Result<NewArchiveMember<'static>, Error> {
         if export.name.contains('\0') {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -492,20 +465,14 @@ impl<'a> ObjectFactory<'a> {
             };
             let len = 2 + export_name.len() + 1;
             let mut id6_data = vec![0; len];
-            let ord = export.ordinal;
-            id6_data[0] = ord as u8;
-            id6_data[1] = (ord >> 8) as u8;
+            id6_data[..2].copy_from_slice(&export.ordinal.to_le_bytes());
             id6_data[2..len - 1].copy_from_slice(export_name.as_bytes());
-            obj.append_section_data(id6, &id6_data, 2);
+            obj.set_section_data(id6, id6_data, 2);
         }
 
-        let name = format!("{}_s{:05}.o", self.output_name.replace('.', "_"), self.seq);
-        self.seq += 1;
+        let name = format!("{}_s{:05}.o", self.output_name.replace('.', "_"), seq);
 
-        Ok(ArchiveMember {
-            name,
-            data: obj.write().map_err(|e| Error::other(e.to_string()))?,
-        })
+        archive_member(obj, name)
     }
 }
 
@@ -526,13 +493,11 @@ mod test {
 
     #[test]
     fn test_gnu_with_bad_input() {
-        let import_lib = GnuImportLibrary::new(
-            ModuleDef::parse("EXPORTS D\u{c}\0", MachineType::AMD64).unwrap(),
-            MachineType::AMD64,
-        );
-        import_lib
-            .write_to(&mut Cursor::new(Vec::new()))
-            .unwrap_err();
+        let lib =
+            crate::ImportLibrary::new("EXPORTS D\u{c}\0", MachineType::AMD64, crate::Flavor::Gnu)
+                .unwrap();
+        let err = lib.write_to(&mut Cursor::new(Vec::new())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
     }
 
     /// Regression test for the i386 jump-stub relocation. The `ff 25 disp32`
@@ -543,7 +508,7 @@ mod test {
     /// and the relocation must point at the `__imp__<name>` symbol.
     #[test]
     fn test_i386_jump_stub_relocation() {
-        let mut factory = ObjectFactory::new("foo.dll", MachineType::I386).unwrap();
+        let factory = ObjectFactory::new("foo.dll", MachineType::I386).unwrap();
         let export = ShortExport {
             name: "_bar".to_string(), // i386 names are mangled with a leading underscore
             ext_name: None,
@@ -555,8 +520,8 @@ mod test {
             private: false,
             constant: false,
         };
-        let member = factory.make_one(&export).unwrap();
-        let coff = &member.data[..];
+        let member = factory.make_one(0, &export).unwrap();
+        let coff = member.buf.as_ref().as_ref();
 
         // --- Parse COFF file header (20 bytes) ---
         let machine = u16::from_le_bytes(coff[0..2].try_into().unwrap());
@@ -646,7 +611,7 @@ mod test {
             ParseOptions::new().add_underscores(false),
         )
         .unwrap();
-        let import_lib = GnuImportLibrary::new(def, MachineType::I386);
+        let import_lib = crate::ImportLibrary::from_def(def, MachineType::I386, crate::Flavor::Gnu);
         let mut cursor = Cursor::new(Vec::new());
         import_lib.write_to(&mut cursor).unwrap();
         let data = cursor.into_inner();
@@ -662,12 +627,12 @@ mod test {
     #[ignore]
     #[test]
     fn debug_head_tail_export() {
-        let mut factory = ObjectFactory::new("python39.dll", MachineType::AMD64).unwrap();
+        let factory = ObjectFactory::new("python39.dll", MachineType::AMD64).unwrap();
         let head = factory.make_head().unwrap();
-        std::fs::write("head.o", head.data).unwrap();
+        std::fs::write("head.o", head.buf.as_ref()).unwrap();
 
         let tail = factory.make_tail().unwrap();
-        std::fs::write("tail.o", tail.data).unwrap();
+        std::fs::write("tail.o", tail.buf.as_ref()).unwrap();
 
         let export = ShortExport {
             name: "PyAST_CompileEx".to_string(),
@@ -680,7 +645,7 @@ mod test {
             private: false,
             constant: false,
         };
-        let exp = factory.make_one(&export).unwrap();
-        std::fs::write("exp.o", exp.data).unwrap();
+        let exp = factory.make_one(0, &export).unwrap();
+        std::fs::write("exp.o", exp.buf.as_ref()).unwrap();
     }
 }
