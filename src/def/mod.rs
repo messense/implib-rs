@@ -66,7 +66,7 @@ impl ModuleDef {
 }
 
 /// COFF short export
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ShortExport {
     /// The name of the export as specified in the .def file or on the command
     /// line, i.e. "foo" in "/EXPORT:foo", and "bar" in "/EXPORT:foo=bar"

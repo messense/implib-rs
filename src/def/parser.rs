@@ -188,7 +188,8 @@ impl<'a> Parser<'a> {
                     self.stack.push(next);
                     return Ok(false);
                 }
-                self.parse_export(next)?;
+                let export = self.parse_export(next.unwrap_value())?;
+                self.def.exports.push(export);
             },
             TokenKind::KwHeapsize => {
                 let (reserve, commit) = self.parse_numbers()?;
@@ -220,14 +221,9 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
-    fn parse_export(&mut self, token: Token<'a>) -> Result<()> {
-        let mut export = ShortExport {
-            name: token.unwrap_value().to_string(),
-            ..Default::default()
-        };
-
+    fn parse_export(&mut self, name: &str) -> Result<ShortExport> {
         let token = self.read();
-        if token.kind == TokenKind::Equal {
+        let (name, ext_name) = if token.kind == TokenKind::Equal {
             let token = self.read();
             if token.kind != TokenKind::Identifier {
                 return Err(Error::new(
@@ -235,23 +231,23 @@ impl<'a> Parser<'a> {
                     format!("expected identifier, found: {:?}", token.kind),
                 ));
             }
-            export.ext_name = Some(export.name);
-            export.name = token.unwrap_value().to_string();
+            (token.unwrap_value(), Some(name))
         } else {
             self.stack.push(token);
-        }
+            (name, None)
+        };
 
-        if self.machine == MachineType::I386 && self.options.add_underscores {
-            if !is_decorated(&export.name) {
-                export.name = format!("_{}", export.name);
-            }
-            if let Some(ext_name) = export.ext_name.as_ref() {
-                if !is_decorated(ext_name) {
-                    export.ext_name = Some(format!("_{}", ext_name));
-                }
-            }
-        }
-
+        // A bare export is a public function imported by name, with no weak
+        // alias and a zero hint. Only NONAME makes the ordinal the lookup key.
+        // As in LLVM, repeated flags stay set and later assignments overwrite
+        // earlier ones. The parser does not require unique modifiers.
+        // https://github.com/llvm/llvm-project/blob/09c2b7c35/llvm/lib/Object/COFFModuleDefinition.cpp#L244-L289
+        let mut alias_target = "";
+        let mut ordinal = 0;
+        let mut no_name = false;
+        let mut data = false;
+        let mut private = false;
+        let mut constant = false;
         loop {
             let token = self.read();
             if token.kind == TokenKind::Identifier
@@ -263,7 +259,7 @@ impl<'a> Parser<'a> {
                     let token = self.read();
                     if let Some(value) = token.value {
                         match value.parse() {
-                            Ok(ordinal) => export.ordinal = ordinal,
+                            Ok(parsed) => ordinal = parsed,
                             Err(_) => {
                                 return Err(Error::new(
                                     ErrorKind::InvalidInput,
@@ -281,13 +277,12 @@ impl<'a> Parser<'a> {
                     // "foo \n @bar" - Not an ordinal modifier at all, but the next
                     // export (fastcall decorated) - complete the current one.
                     self.stack.push(token);
-                    self.def.exports.push(export);
-                    return Ok(());
+                    break;
                 }
                 // "foo @10"
                 let token = self.read();
                 if token.kind == TokenKind::KwNoname {
-                    export.no_name = true;
+                    no_name = true;
                 } else {
                     self.stack.push(token);
                 }
@@ -296,18 +291,18 @@ impl<'a> Parser<'a> {
 
             match token.kind {
                 TokenKind::KwData => {
-                    export.data = true;
+                    data = true;
                 }
                 TokenKind::KwConstant => {
-                    export.constant = true;
+                    constant = true;
                 }
                 TokenKind::KwPrivate => {
-                    export.private = true;
+                    private = true;
                 }
                 TokenKind::EqualEqual => {
                     let token = self.read();
                     if let Some(value) = token.value {
-                        export.alias_target = value.to_string();
+                        alias_target = value;
                     } else {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
@@ -319,12 +314,32 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     self.stack.push(token);
-                    self.def.exports.push(export);
                     break;
                 }
             }
         }
-        Ok(())
+
+        let decorate = |name: &str| {
+            if self.machine == MachineType::I386
+                && self.options.add_underscores
+                && !is_decorated(name)
+            {
+                format!("_{name}")
+            } else {
+                name.to_owned()
+            }
+        };
+        Ok(ShortExport {
+            name: decorate(name),
+            ext_name: ext_name.map(decorate),
+            symbol_name: String::new(),
+            alias_target: alias_target.to_owned(),
+            ordinal,
+            no_name,
+            data,
+            private,
+            constant,
+        })
     }
 
     // HEAPSIZE/STACKSIZE reserve[,commit]
