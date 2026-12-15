@@ -250,36 +250,29 @@ impl<'a> Parser<'a> {
         let mut constant = false;
         loop {
             let token = self.read();
-            if token.kind == TokenKind::Identifier
-                && token.value.map(|v| v.starts_with('@')).unwrap_or_default()
-            {
-                let value = token.unwrap_value();
-                if value == "@" {
-                    // "foo @ 10"
+            if let Some(suffix) = token.value.and_then(|s| s.strip_prefix('@')) {
+                let digits = if suffix.is_empty() {
                     let token = self.read();
-                    if let Some(value) = token.value {
-                        match value.parse() {
-                            Ok(parsed) => ordinal = parsed,
-                            Err(_) => {
-                                return Err(Error::new(
-                                    ErrorKind::InvalidInput,
-                                    format!("invalid ordinal: {}", value),
-                                ))
-                            }
-                        }
-                    } else {
+                    let Some(value) = token.value else {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
-                            format!("expected identifier, found: {:?}", token.kind),
+                            format!("expected ordinal, found {:?}", token.kind),
                         ));
-                    }
-                } else if value[1..].parse::<u16>().is_err() {
-                    // "foo \n @bar" - Not an ordinal modifier at all, but the next
-                    // export (fastcall decorated) - complete the current one.
+                    };
+                    value
+                } else if suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    suffix
+                } else {
+                    // A fastcall name such as @foo@4 starts the next export.
                     self.stack.push(token);
                     break;
-                }
-                // "foo @10"
+                };
+                ordinal = digits.parse().map_err(|error| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid ordinal {digits}: {error}"),
+                    )
+                })?;
                 let token = self.read();
                 if token.kind == TokenKind::KwNoname {
                     no_name = true;
@@ -440,6 +433,30 @@ fn is_decorated(sym: &str) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_export_ordinals() {
+        let def = ModuleDef::parse(
+            "EXPORTS\nfoo @10 NONAME\nbar @ 11\n@fast@4\n",
+            MachineType::AMD64,
+        )
+        .unwrap();
+        let actual: Vec<_> = def
+            .exports
+            .iter()
+            .map(|export| (export.name.as_str(), export.ordinal, export.no_name))
+            .collect();
+        assert_eq!(
+            actual,
+            [("foo", 10, true), ("bar", 11, false), ("@fast@4", 0, false)]
+        );
+
+        for ordinal in ["@65536", "@ 65536"] {
+            let input = format!("EXPORTS foo {ordinal}\n");
+            let err = ModuleDef::parse(&input, MachineType::AMD64).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+    }
 
     #[test]
     fn test_lexer() {
