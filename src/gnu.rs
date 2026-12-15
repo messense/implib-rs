@@ -487,7 +487,7 @@ impl<'a> ObjectFactory<'a> {
         if !export.no_name {
             // Remove i386 mangling added by the def parser.
             let export_name = match self.machine {
-                MachineType::I386 => export.name.strip_prefix("_").unwrap(),
+                MachineType::I386 => export.name.strip_prefix('_').unwrap_or(&export.name),
                 _ => &export.name,
             };
             let len = 2 + export_name.len() + 1;
@@ -634,6 +634,29 @@ mod test {
             "i386 thunk reloc target must be `__imp__<mangled-name>`; got {:?}",
             std::str::from_utf8(&target_name)
         );
+    }
+
+    #[test]
+    fn test_gnu_i386_without_leading_underscores() {
+        use crate::def::ParseOptions;
+
+        let def = ModuleDef::parse_with_options(
+            "LIBRARY foo.dll\nEXPORTS\nbar\nbaz DATA\n",
+            MachineType::I386,
+            ParseOptions::new().add_underscores(false),
+        )
+        .unwrap();
+        let import_lib = GnuImportLibrary::new(def, MachineType::I386);
+        let mut cursor = Cursor::new(Vec::new());
+        import_lib.write_to(&mut cursor).unwrap();
+        let data = cursor.into_inner();
+        assert_eq!(&data[..8], b"!<arch>\n");
+        assert!(data
+            .windows(b"__imp_bar\0".len())
+            .any(|w| w == b"__imp_bar\0"));
+        assert!(!data
+            .windows(b"__imp__bar\0".len())
+            .any(|w| w == b"__imp__bar\0"));
     }
 
     #[ignore]

@@ -165,3 +165,27 @@ fn test_import_library_msvc_arm64x() {
         "expected many native ARM64 symbols in the regular symbol table, got {regular_num_symbols}"
     );
 }
+
+#[cfg(feature = "msvc")]
+#[test]
+fn test_import_library_msvc_i386_no_leading_underscores() {
+    use implib::def::{ModuleDef, ParseOptions};
+
+    let def = ModuleDef::parse_with_options(
+        "LIBRARY foo.dll\nEXPORTS\nbar\nbaz DATA\n",
+        MachineType::I386,
+        ParseOptions::new().add_underscores(false),
+    )
+    .unwrap();
+    let import_lib = ImportLibrary::from_def(def, MachineType::I386, Flavor::Msvc);
+    let mut lib = std::io::Cursor::new(Vec::new());
+    import_lib.write_to(&mut lib).unwrap();
+    let data = lib.into_inner();
+    assert_eq!(&data[..8], b"!<arch>\n");
+    assert!(data
+        .windows(b"__imp_bar\0".len())
+        .any(|w| w == b"__imp_bar\0"));
+    assert!(!data
+        .windows(b"__imp__bar\0".len())
+        .any(|w| w == b"__imp__bar\0"));
+}

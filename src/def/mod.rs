@@ -5,6 +5,36 @@ use crate::MachineType;
 
 mod parser;
 
+/// Options for parsing a `.DEF` file
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseOptions {
+    add_underscores: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            add_underscores: true,
+        }
+    }
+}
+
+impl ParseOptions {
+    /// Create default parse options
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Control whether undecorated export names on `MachineType::I386` are
+    /// prefixed with a leading underscore (defaults to `true`).
+    ///
+    /// Set to `false` to match `dlltool --no-leading-underscore`.
+    pub fn add_underscores(mut self, add_underscores: bool) -> Self {
+        self.add_underscores = add_underscores;
+        self
+    }
+}
+
 /// Simple .DEF file parser
 #[derive(Debug, Clone, Default)]
 pub struct ModuleDef {
@@ -23,7 +53,15 @@ pub struct ModuleDef {
 
 impl ModuleDef {
     pub fn parse(def: &str, machine: MachineType) -> Result<ModuleDef, Error> {
-        Parser::new(def, machine).parse()
+        Self::parse_with_options(def, machine, ParseOptions::default())
+    }
+
+    pub fn parse_with_options(
+        def: &str,
+        machine: MachineType,
+        options: ParseOptions,
+    ) -> Result<ModuleDef, Error> {
+        Parser::new(def, machine, options).parse()
     }
 }
 
@@ -65,5 +103,55 @@ mod test {
         assert!(!def.exports[0].data);
         assert_eq!(def.exports[1].name, "baz");
         assert!(def.exports[1].data);
+    }
+
+    #[test]
+    fn test_module_def_parse_i386_default_adds_underscores() {
+        let def = ModuleDef::parse(
+            "LIBRARY foo.dll\nEXPORTS\nfoo\next = internal\n@fast\n?cpp\nstd@4\n",
+            MachineType::I386,
+        )
+        .unwrap();
+        assert_eq!(def.exports.len(), 5);
+        assert_eq!(def.exports[0].name, "_foo");
+        assert_eq!(def.exports[0].ext_name, None);
+        assert_eq!(def.exports[1].name, "_internal");
+        assert_eq!(def.exports[1].ext_name.as_deref(), Some("_ext"));
+        assert_eq!(def.exports[2].name, "@fast");
+        assert_eq!(def.exports[3].name, "?cpp");
+        assert_eq!(def.exports[4].name, "std@4");
+    }
+
+    #[test]
+    fn test_module_def_parse_i386_without_underscores() {
+        let def = ModuleDef::parse_with_options(
+            "LIBRARY foo.dll\nEXPORTS\nfoo\next = internal\n@fast\n?cpp\nstd@4\n",
+            MachineType::I386,
+            ParseOptions::new().add_underscores(false),
+        )
+        .unwrap();
+        assert_eq!(def.exports.len(), 5);
+        assert_eq!(def.exports[0].name, "foo");
+        assert_eq!(def.exports[0].ext_name, None);
+        assert_eq!(def.exports[1].name, "internal");
+        assert_eq!(def.exports[1].ext_name.as_deref(), Some("ext"));
+        assert_eq!(def.exports[2].name, "@fast");
+        assert_eq!(def.exports[3].name, "?cpp");
+        assert_eq!(def.exports[4].name, "std@4");
+    }
+
+    #[test]
+    fn test_module_def_parse_amd64_ignores_add_underscores() {
+        let input = "LIBRARY foo.dll\nEXPORTS\nfoo\n";
+        for add_underscores in [true, false] {
+            let def = ModuleDef::parse_with_options(
+                input,
+                MachineType::AMD64,
+                ParseOptions::new().add_underscores(add_underscores),
+            )
+            .unwrap();
+            assert_eq!(def.exports.len(), 1);
+            assert_eq!(def.exports[0].name, "foo");
+        }
     }
 }

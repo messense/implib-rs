@@ -2,7 +2,7 @@ use std::io::{Error, ErrorKind};
 use std::iter::Peekable;
 use std::str::CharIndices;
 
-use super::{ModuleDef, ShortExport};
+use super::{ModuleDef, ParseOptions, ShortExport};
 use crate::MachineType;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -154,15 +154,17 @@ pub struct Parser<'a> {
     stack: Vec<Token<'a>>,
     def: ModuleDef,
     machine: MachineType,
+    options: ParseOptions,
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(text: &'a str, machine: MachineType) -> Self {
+    pub fn new(text: &'a str, machine: MachineType, options: ParseOptions) -> Self {
         Parser {
             lexer: Lexer::new(text),
             stack: Vec::new(),
             def: ModuleDef::default(),
             machine,
+            options,
         }
     }
 
@@ -239,7 +241,7 @@ impl<'a> Parser<'a> {
             self.stack.push(token);
         }
 
-        if self.machine == MachineType::I386 {
+        if self.machine == MachineType::I386 && self.options.add_underscores {
             if !is_decorated(&export.name) {
                 export.name = format!("_{}", export.name);
             }
@@ -514,19 +516,31 @@ mod test {
 
     #[test]
     fn test_parser() {
-        Parser::new("", MachineType::AMD64).parse().unwrap();
+        Parser::new("", MachineType::AMD64, ParseOptions::default())
+            .parse()
+            .unwrap();
 
-        let def = Parser::new("NAME foo", MachineType::AMD64).parse().unwrap();
+        let def = Parser::new("NAME foo", MachineType::AMD64, ParseOptions::default())
+            .parse()
+            .unwrap();
         assert_eq!(def.import_name, "foo");
 
-        let def = Parser::new("LIBRARY foo.dll", MachineType::AMD64)
-            .parse()
-            .unwrap();
+        let def = Parser::new(
+            "LIBRARY foo.dll",
+            MachineType::AMD64,
+            ParseOptions::default(),
+        )
+        .parse()
+        .unwrap();
         assert_eq!(def.import_name, "foo.dll");
 
-        let def = Parser::new(";\n; comment\nLIBRARY foo.dll", MachineType::AMD64)
-            .parse()
-            .unwrap();
+        let def = Parser::new(
+            ";\n; comment\nLIBRARY foo.dll",
+            MachineType::AMD64,
+            ParseOptions::default(),
+        )
+        .parse()
+        .unwrap();
         assert_eq!(def.import_name, "foo.dll");
 
         let def = Parser::new(
@@ -542,6 +556,7 @@ PyArg_Parse
 PyByteArray_Type DATA
 PyBytesIter_Type DATA"#,
             MachineType::AMD64,
+            ParseOptions::default(),
         )
         .parse()
         .unwrap();
@@ -559,10 +574,14 @@ PyBytesIter_Type DATA"#,
 
     #[test]
     fn test_parser_with_bad_input() {
-        Parser::new(" \u{b}EXPORTS D \u{b}===", MachineType::AMD64)
-            .parse()
-            .unwrap_err();
-        Parser::new("EXPORTS 8= @", MachineType::AMD64)
+        Parser::new(
+            " \u{b}EXPORTS D \u{b}===",
+            MachineType::AMD64,
+            ParseOptions::default(),
+        )
+        .parse()
+        .unwrap_err();
+        Parser::new("EXPORTS 8= @", MachineType::AMD64, ParseOptions::default())
             .parse()
             .unwrap_err();
     }
