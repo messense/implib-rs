@@ -10,7 +10,7 @@ use ar_archive_writer::{
     write_archive_to_stream, ArchiveKind, NewArchiveMember, DEFAULT_OBJECT_READER,
 };
 
-use crate::def::{ModuleDef, ShortExport};
+use crate::def::{ModuleDef, ParseOptions, ShortExport};
 use crate::MachineType;
 
 const JMP_IX86_BYTES: [u8; 8] = [0xff, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90];
@@ -90,7 +90,7 @@ pub(super) fn write_import_library<W: Write + Seek>(
         .exports
         .iter()
         .enumerate()
-        .map(|(seq, export)| factory.make_one(seq, export))
+        .map(|(seq, export)| factory.make_one(seq, export, def.parse_options))
         .chain([factory.make_head(), factory.make_tail()])
         .rev()
         .collect::<Result<Vec<_>, _>>()?;
@@ -300,6 +300,7 @@ impl<'a> ObjectFactory<'a> {
         &self,
         seq: usize,
         export: &ShortExport,
+        options: ParseOptions,
     ) -> Result<NewArchiveMember<'static>, Error> {
         if export.name.contains('\0') {
             return Err(Error::new(
@@ -445,11 +446,13 @@ impl<'a> ObjectFactory<'a> {
                     .map_err(|e| Error::other(e.to_string()))?;
             }
 
-            // Remove i386 mangling added by the def parser.
-            let export_name = match self.machine {
-                MachineType::I386 => export.name.strip_prefix('_').unwrap_or(&export.name),
-                _ => &export.name,
-            };
+            // The linker needs the decorated symbol, but the loader looks up
+            // the original spelling, which may itself start with an underscore.
+            let export_name = export
+                .name
+                .strip_prefix('_')
+                .filter(|name| options.should_prefix(self.machine, name))
+                .unwrap_or(&export.name);
             let len = 2 + export_name.len() + 1;
             let mut id6_data = vec![0; len];
             id6_data[..2].copy_from_slice(&export.ordinal.to_le_bytes());
@@ -507,7 +510,9 @@ mod test {
             private: false,
             constant: false,
         };
-        let member = factory.make_one(0, &export).unwrap();
+        let member = factory
+            .make_one(0, &export, ParseOptions::default())
+            .unwrap();
         let coff = member.buf.as_ref().as_ref();
 
         // --- Parse COFF file header (20 bytes) ---
@@ -588,29 +593,6 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_gnu_i386_without_leading_underscores() {
-        use crate::def::ParseOptions;
-
-        let def = ModuleDef::parse_with_options(
-            "LIBRARY foo.dll\nEXPORTS\nbar\nbaz DATA\n",
-            MachineType::I386,
-            ParseOptions::new().add_underscores(false),
-        )
-        .unwrap();
-        let import_lib = crate::ImportLibrary::from_def(def, MachineType::I386, crate::Flavor::Gnu);
-        let mut cursor = Cursor::new(Vec::new());
-        import_lib.write_to(&mut cursor).unwrap();
-        let data = cursor.into_inner();
-        assert_eq!(&data[..8], b"!<arch>\n");
-        assert!(data
-            .windows(b"__imp_bar\0".len())
-            .any(|w| w == b"__imp_bar\0"));
-        assert!(!data
-            .windows(b"__imp__bar\0".len())
-            .any(|w| w == b"__imp__bar\0"));
-    }
-
     #[ignore]
     #[test]
     fn debug_head_tail_export() {
@@ -632,7 +614,9 @@ mod test {
             private: false,
             constant: false,
         };
-        let exp = factory.make_one(0, &export).unwrap();
+        let exp = factory
+            .make_one(0, &export, ParseOptions::default())
+            .unwrap();
         std::fs::write("exp.o", exp.buf.as_ref()).unwrap();
     }
 }

@@ -25,6 +25,13 @@ impl ParseOptions {
         Self::default()
     }
 
+    pub(crate) fn should_prefix(self, machine: MachineType, name: &str) -> bool {
+        machine == MachineType::I386
+            && self.add_underscores
+            && !name.starts_with('?')
+            && !name.contains('@')
+    }
+
     /// Control whether undecorated export names on `MachineType::I386` are
     /// prefixed with a leading underscore (defaults to `true`).
     ///
@@ -38,6 +45,9 @@ impl ParseOptions {
 /// Simple .DEF file parser
 #[derive(Debug, Clone, Default)]
 pub struct ModuleDef {
+    /// Decoration applied when parsing the exports. For hand-built definitions,
+    /// disable underscore insertion if the names are already DLL export names.
+    pub parse_options: ParseOptions,
     pub exports: Vec<ShortExport>,
     pub import_name: String,
     pub image_base: u64,
