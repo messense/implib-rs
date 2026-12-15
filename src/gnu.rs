@@ -81,9 +81,10 @@ fn append_thunk(obj: &mut Object<'_>, section: SectionId, ordinal: Option<u16>) 
 pub(super) fn write_import_library<W: Write + Seek>(
     def: &ModuleDef,
     machine: MachineType,
+    import_id: Option<u128>,
     writer: &mut W,
 ) -> Result<(), Error> {
-    let factory = ObjectFactory::new(&def.import_name, machine)?;
+    let factory = ObjectFactory::new(&def.import_name, machine, import_id)?;
     // Number exports in definition order before reversing the archive, so
     // the tail comes first, followed by the head and then the imports.
     let members = def
@@ -101,11 +102,15 @@ pub(super) fn write_import_library<W: Write + Seek>(
 struct ObjectFactory<'a> {
     machine: MachineType,
     import_name: &'a str,
-    output_name: String,
+    stem: String,
 }
 
 impl<'a> ObjectFactory<'a> {
-    fn new(import_name: &'a str, machine: MachineType) -> Result<Self, Error> {
+    fn new(
+        import_name: &'a str,
+        machine: MachineType,
+        import_id: Option<u128>,
+    ) -> Result<Self, Error> {
         if import_name.contains('\0') {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -115,7 +120,10 @@ impl<'a> ObjectFactory<'a> {
         Ok(Self {
             machine,
             import_name,
-            output_name: format!("{}.a", import_name),
+            stem: match import_id {
+                Some(id) => format!("implib_{id:032x}"),
+                None => import_name.replace('.', "_"),
+            },
         })
     }
     fn make_relocation(
@@ -187,10 +195,8 @@ impl<'a> ObjectFactory<'a> {
         obj.add_relocation(id2, self.make_relocation(16, id5_sym, 0, img_rel))
             .map_err(|e| Error::other(e.to_string()))?;
 
-        let import_name = self.import_name.replace('.', "_");
-
         let head_sym = Symbol {
-            name: format!("_head_{}", import_name).into_bytes(),
+            name: format!("_head_{}", self.stem).into_bytes(),
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -202,7 +208,7 @@ impl<'a> ObjectFactory<'a> {
         obj.add_symbol(head_sym);
 
         let iname_sym = Symbol {
-            name: format!("{}_iname", import_name).into_bytes(),
+            name: format!("{}_iname", self.stem).into_bytes(),
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -216,7 +222,7 @@ impl<'a> ObjectFactory<'a> {
         obj.append_section_data(id2, &[0; 20], 4);
         obj.add_relocation(id2, self.make_relocation(12, iname_sym_id, 0, img_rel))
             .map_err(|e| Error::other(e.to_string()))?;
-        archive_member(obj, format!("{}_h.o", self.output_name.replace('.', "_")))
+        archive_member(obj, format!("{}_a_h.o", self.stem))
     }
 
     fn make_tail(&self) -> Result<NewArchiveMember<'static>, Error> {
@@ -273,9 +279,8 @@ impl<'a> ObjectFactory<'a> {
 
         obj.add_file_symbol(b"fake".to_vec());
 
-        let import_name = self.import_name.replace('.', "_");
         let iname_sym = Symbol {
-            name: format!("{}_iname", import_name).into_bytes(),
+            name: format!("{}_iname", self.stem).into_bytes(),
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -293,7 +298,7 @@ impl<'a> ObjectFactory<'a> {
         import_name_bytes.push(b'\0');
         obj.set_section_data(id7, import_name_bytes, 4);
 
-        archive_member(obj, format!("{}_t.o", self.output_name.replace('.', "_")))
+        archive_member(obj, format!("{}_a_t.o", self.stem))
     }
 
     fn make_one(
@@ -368,9 +373,8 @@ impl<'a> ObjectFactory<'a> {
                 | IMAGE_SCN_MEM_WRITE,
         };
 
-        let import_name = self.import_name.replace('.', "_");
         let head_sym = Symbol {
-            name: format!("_head_{}", import_name).into_bytes(),
+            name: format!("_head_{}", self.stem).into_bytes(),
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -460,7 +464,7 @@ impl<'a> ObjectFactory<'a> {
             obj.set_section_data(id6, id6_data, 2);
         }
 
-        let name = format!("{}_s{:05}.o", self.output_name.replace('.', "_"), seq);
+        let name = format!("{}_a_s{:05}.o", self.stem, seq);
 
         archive_member(obj, name)
     }
@@ -498,7 +502,7 @@ mod test {
     /// and the relocation must point at the `__imp__<name>` symbol.
     #[test]
     fn test_i386_jump_stub_relocation() {
-        let factory = ObjectFactory::new("foo.dll", MachineType::I386).unwrap();
+        let factory = ObjectFactory::new("foo.dll", MachineType::I386, None).unwrap();
         let export = ShortExport {
             name: "_bar".to_string(), // i386 names are mangled with a leading underscore
             ext_name: None,
@@ -596,7 +600,7 @@ mod test {
     #[ignore]
     #[test]
     fn debug_head_tail_export() {
-        let factory = ObjectFactory::new("python39.dll", MachineType::AMD64).unwrap();
+        let factory = ObjectFactory::new("python39.dll", MachineType::AMD64, None).unwrap();
         let head = factory.make_head().unwrap();
         std::fs::write("head.o", head.buf.as_ref()).unwrap();
 
