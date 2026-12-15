@@ -1,0 +1,91 @@
+#![cfg(feature = "gnu")]
+
+use std::io::Cursor;
+
+use implib::{Flavor, ImportLibrary, MachineType};
+use object::read::{archive::ArchiveFile, coff::CoffFile};
+use object::{Object, ObjectSection};
+
+fn archive_bytes(lib: ImportLibrary, case: &str) -> Vec<u8> {
+    let mut writer = Cursor::new(Vec::new());
+    lib.write_to(&mut writer)
+        .unwrap_or_else(|err| panic!("{case}: failed to write archive: {err}"));
+    writer.into_inner()
+}
+
+fn foo_dll_objects<'a>(data: &'a [u8], case: &str) -> Vec<(&'a str, CoffFile<'a>)> {
+    let archive =
+        ArchiveFile::parse(data).unwrap_or_else(|err| panic!("{case}: invalid archive: {err}"));
+    let members: Vec<_> = archive
+        .members()
+        .map(|member| {
+            let member =
+                member.unwrap_or_else(|err| panic!("{case}: invalid archive member: {err}"));
+            let name = std::str::from_utf8(member.name()).unwrap_or_else(|err| {
+                panic!("{case}: invalid member name {:?}: {err}", member.name())
+            });
+            let bytes = member
+                .data(data)
+                .unwrap_or_else(|err| panic!("{case}: cannot read {name}: {err}"));
+            let object = CoffFile::parse(bytes)
+                .unwrap_or_else(|err| panic!("{case}: invalid COFF in {name}: {err}"));
+            (name, object)
+        })
+        .collect();
+    let names: Vec<_> = members
+        .iter()
+        .filter_map(|(name, member)| {
+            let section = member.section_by_name(".idata$7")?;
+            let data = section
+                .data()
+                .unwrap_or_else(|err| panic!("{case}: cannot read {name} .idata$7: {err}"));
+            Some((name, data))
+        })
+        .collect();
+    assert!(
+        names.iter().any(|(_, data)| *data == b"foo.dll\0"),
+        "{case}: expected foo.dll in .idata$7, found {names:?}"
+    );
+    members
+}
+
+#[test]
+fn import_table_entries() {
+    let def = "LIBRARY foo.dll\nEXPORTS\nby_name\nby_ordinal @ 4660 NONAME\n";
+    for (machine, ordinal) in [
+        (MachineType::I386, &0x8000_1234u32.to_le_bytes()[..]),
+        (MachineType::ARMNT, &0x8000_1234u32.to_le_bytes()[..]),
+        (
+            MachineType::AMD64,
+            &0x8000_0000_0000_1234u64.to_le_bytes()[..],
+        ),
+    ] {
+        let case = format!("{machine:?}");
+        let lib = ImportLibrary::new(def, machine, Flavor::Gnu)
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
+        let bytes = archive_bytes(lib, &case);
+        let members = foo_dll_objects(&bytes, &case);
+        for table in [".idata$4", ".idata$5"] {
+            let mut entries = Vec::new();
+            for (name, member) in &members {
+                let section = member
+                    .section_by_name(table)
+                    .unwrap_or_else(|| panic!("{machine:?}: {name} is missing {table}"));
+                let data = section
+                    .data()
+                    .unwrap_or_else(|err| panic!("{machine:?}: {name} {table}: {err}"));
+                if !data.is_empty() {
+                    entries.push((data, section.relocations().count()));
+                }
+            }
+            // One named import, one ordinal and a null terminator.
+            entries.sort_unstable();
+            let zero = &[0; 8][..ordinal.len()];
+            assert_eq!(
+                entries,
+                [(zero, 0), (zero, 1), (ordinal, 0)],
+                "{machine:?} {table}: expected (bytes, relocation count) for terminator, name and ordinal"
+            );
+        }
+    }
+}
