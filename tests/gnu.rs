@@ -89,3 +89,44 @@ fn import_table_entries() {
         }
     }
 }
+
+#[test]
+fn i386_export_names() {
+    use implib::def::{ModuleDef, ParseOptions};
+
+    for (prefix, export, symbol, lookup) in [
+        (true, "foo", "__imp__foo", "foo"),
+        (true, "_foo", "__imp___foo", "_foo"),
+        (true, "_foo@4", "__imp__foo@4", "_foo@4"),
+        (false, "foo", "__imp_foo", "foo"),
+        (false, "_foo DATA", "__imp__foo", "_foo"),
+        (false, "_foo = internal", "__imp__foo", "_foo"),
+    ] {
+        let case = format!("i386 export {export:?}, add_underscores={prefix}");
+        let def = ModuleDef::parse_with_options(
+            &format!("LIBRARY foo.dll\nEXPORTS\n{export}\n"),
+            MachineType::I386,
+            ParseOptions::new().add_underscores(prefix),
+        )
+        .unwrap_or_else(|err| panic!("{case}: {err}"));
+        let bytes = archive_bytes(
+            ImportLibrary::from_def(def, MachineType::I386, Flavor::Gnu),
+            &case,
+        );
+        let members = foo_dll_objects(&bytes, &case);
+        let (name, member) = members
+            .iter()
+            .find(|(_, o)| o.symbol_by_name(symbol).is_some())
+            .unwrap_or_else(|| panic!("{case}: missing {symbol}"));
+        let hint_name = member
+            .section_by_name(".idata$6")
+            .unwrap_or_else(|| panic!("{case}: {name} defines {symbol} but lacks .idata$6"))
+            .data()
+            .unwrap_or_else(|err| panic!("{case}: {name} .idata$6: {err}"));
+        assert_eq!(
+            hint_name,
+            format!("\0\0{lookup}\0").as_bytes(),
+            "{case}: {name} .idata$6"
+        );
+    }
+}

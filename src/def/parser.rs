@@ -144,7 +144,6 @@ pub struct Parser<'a> {
     stack: Vec<Token<'a>>,
     def: ModuleDef,
     machine: MachineType,
-    options: ParseOptions,
 }
 
 impl<'a> Parser<'a> {
@@ -152,9 +151,11 @@ impl<'a> Parser<'a> {
         Parser {
             lexer: Lexer::new(text),
             stack: Vec::new(),
-            def: ModuleDef::default(),
+            def: ModuleDef {
+                parse_options: options,
+                ..ModuleDef::default()
+            },
             machine,
-            options,
         }
     }
 
@@ -307,10 +308,7 @@ impl<'a> Parser<'a> {
         }
 
         let decorate = |name: &str| {
-            if self.machine == MachineType::I386
-                && self.options.add_underscores
-                && !is_decorated(name)
-            {
+            if self.def.parse_options.should_prefix(self.machine, name) {
                 format!("_{name}")
             } else {
                 name.to_owned()
@@ -418,10 +416,6 @@ impl<'a> Parser<'a> {
             .parse()
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "expected integer"))
     }
-}
-
-fn is_decorated(sym: &str) -> bool {
-    sym.starts_with('@') || sym.starts_with('?') || sym.contains('@')
 }
 
 #[cfg(test)]
