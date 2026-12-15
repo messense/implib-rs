@@ -60,7 +60,7 @@ impl<'a> Iterator for Lexer<'a> {
     type Item = Token<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some((i, c)) = self.chars.next() {
+        if let Some((i, c)) = self.chars.find(|&(_, c)| !c.is_whitespace()) {
             match c {
                 '\0' => Some(Token {
                     kind: TokenKind::Eof,
@@ -102,41 +102,31 @@ impl<'a> Iterator for Lexer<'a> {
                     })
                 }
                 _ => {
-                    let mut end = i;
-                    for (j, next_c) in self.chars.by_ref() {
-                        match next_c {
-                            '=' | ',' | ';' | '\r' | '\n' | ' ' | '\t' | '\x0B' => {
-                                end = j;
-                                break;
-                            }
-                            _ => {
-                                end = j + next_c.len_utf8();
-                            }
-                        }
+                    let mut end = i + c.len_utf8();
+                    while let Some((j, next_c)) = self.chars.next_if(|&(_, c)| {
+                        !matches!(c, '=' | ',' | ';' | '\r' | '\n' | ' ' | '\t' | '\x0B')
+                    }) {
+                        end = j + next_c.len_utf8();
                     }
-                    let word = self.text[i..end].trim();
-                    if word.is_empty() {
-                        self.next()
-                    } else {
-                        let kind = match word {
-                            "BASE" => TokenKind::KwBase,
-                            "CONSTANT" => TokenKind::KwConstant,
-                            "DATA" => TokenKind::KwData,
-                            "EXPORTS" => TokenKind::KwExports,
-                            "HEAPSIZE" => TokenKind::KwHeapsize,
-                            "LIBRARY" => TokenKind::KwLibrary,
-                            "NAME" => TokenKind::KwName,
-                            "NONAME" => TokenKind::KwNoname,
-                            "PRIVATE" => TokenKind::KwPrivate,
-                            "STACKSIZE" => TokenKind::KwStacksize,
-                            "VERSION" => TokenKind::KwVersion,
-                            _ => TokenKind::Identifier,
-                        };
-                        Some(Token {
-                            kind,
-                            value: Some(word),
-                        })
-                    }
+                    let word = self.text[i..end].trim_end();
+                    let kind = match word {
+                        "BASE" => TokenKind::KwBase,
+                        "CONSTANT" => TokenKind::KwConstant,
+                        "DATA" => TokenKind::KwData,
+                        "EXPORTS" => TokenKind::KwExports,
+                        "HEAPSIZE" => TokenKind::KwHeapsize,
+                        "LIBRARY" => TokenKind::KwLibrary,
+                        "NAME" => TokenKind::KwName,
+                        "NONAME" => TokenKind::KwNoname,
+                        "PRIVATE" => TokenKind::KwPrivate,
+                        "STACKSIZE" => TokenKind::KwStacksize,
+                        "VERSION" => TokenKind::KwVersion,
+                        _ => TokenKind::Identifier,
+                    };
+                    Some(Token {
+                        kind,
+                        value: Some(word),
+                    })
                 }
             }
         } else {
@@ -221,17 +211,29 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
+    fn read_export_target(&mut self) -> Result<&'a str> {
+        let token = self.read();
+        if token.kind != TokenKind::Identifier {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("expected export target, found {:?}", token.kind),
+            ));
+        }
+        let target = token.unwrap_value();
+        if target == "@" {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "missing export target before @",
+            ));
+        }
+        Ok(target)
+    }
+
     fn parse_export(&mut self, name: &str) -> Result<ShortExport> {
         let token = self.read();
         let (name, ext_name) = if token.kind == TokenKind::Equal {
-            let token = self.read();
-            if token.kind != TokenKind::Identifier {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("expected identifier, found: {:?}", token.kind),
-                ));
-            }
-            (token.unwrap_value(), Some(name))
+            let target = self.read_export_target()?;
+            (target, Some(name))
         } else {
             self.stack.push(token);
             (name, None)
@@ -293,15 +295,7 @@ impl<'a> Parser<'a> {
                     private = true;
                 }
                 TokenKind::EqualEqual => {
-                    let token = self.read();
-                    if let Some(value) = token.value {
-                        alias_target = value;
-                    } else {
-                        return Err(Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("expected identifier, found: {:?}", token.kind),
-                        ));
-                    }
+                    alias_target = self.read_export_target()?;
                     // Skipped mingw i386 handling
                     // See https://github.com/llvm/llvm-project/blob/09c2b7c35af8c4bad39f03e9f60df8bd07323028/llvm/lib/Object/COFFModuleDefinition.cpp#L282-L283
                 }
@@ -455,6 +449,27 @@ mod test {
             let input = format!("EXPORTS foo {ordinal}\n");
             let err = ModuleDef::parse(&input, MachineType::AMD64).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn test_export_name_delimiters() {
+        let err = ModuleDef::parse("EXPORTS foo == == bar", MachineType::AMD64).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        for input in [
+            "foo=bar==baz",
+            "foo = bar == baz",
+            "foo  =  bar  ==  baz",
+            "foo\x0c = bar == baz",
+        ] {
+            let def = ModuleDef::parse(&format!("EXPORTS {input}"), MachineType::AMD64)
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+            assert_eq!(def.exports.len(), 1, "{input}: {:?}", def.exports);
+            let export = &def.exports[0];
+            assert_eq!(export.name, "bar", "{input}");
+            assert_eq!(export.ext_name.as_deref(), Some("foo"), "{input}");
+            assert_eq!(export.alias_target, "baz", "{input}");
         }
     }
 
