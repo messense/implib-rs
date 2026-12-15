@@ -15,7 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
-      - run: cargo check
+      - run: cargo check --no-default-features
+      - run: cargo check --no-default-features --features msvc
+      - run: cargo check --no-default-features --features gnu
+      - run: cargo check --all-features
+      - run: cargo test --no-default-features
 
   test:
     name: Test Suite

@@ -1,3 +1,5 @@
+#![cfg(any(feature = "msvc", feature = "gnu"))]
+
 use implib::{Flavor, ImportLibrary, MachineType};
 
 #[cfg(feature = "msvc")]
@@ -13,6 +15,7 @@ fn test_import_library_msvc_amd64() {
     import_lib.write_to(&mut lib).unwrap();
 }
 
+#[cfg(feature = "msvc")]
 #[test]
 fn test_import_library_msvc_i386() {
     let import_lib = ImportLibrary::new(

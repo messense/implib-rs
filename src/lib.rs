@@ -1,8 +1,5 @@
-#[cfg(any(not(feature = "msvc"), not(feature = "gnu")))]
-use std::io::ErrorKind;
+#[cfg(any(feature = "msvc", feature = "gnu"))]
 use std::io::{Error, Seek, Write};
-
-use object::pe::*;
 
 /// Parse .DEF file
 pub mod def;
@@ -17,6 +14,7 @@ mod msvc;
 use self::gnu::GnuImportLibrary;
 #[cfg(feature = "msvc")]
 use self::msvc::MsvcImportLibrary;
+#[cfg(any(feature = "msvc", feature = "gnu"))]
 use crate::def::ModuleDef;
 
 /// Machine types
@@ -24,36 +22,20 @@ use crate::def::ModuleDef;
 #[repr(u16)]
 pub enum MachineType {
     /// Intel 386
-    I386 = IMAGE_FILE_MACHINE_I386.0,
+    I386 = 0x014c,
     /// ARM Thumb-2 Little-Endian
-    ARMNT = IMAGE_FILE_MACHINE_ARMNT.0,
+    ARMNT = 0x01c4,
     /// AMD64 (K8)
-    AMD64 = IMAGE_FILE_MACHINE_AMD64.0,
-    ARM64 = IMAGE_FILE_MACHINE_ARM64.0,
+    AMD64 = 0x8664,
+    ARM64 = 0xaa64,
     /// ARM64EC (Emulation Compatible)
-    ARM64EC = IMAGE_FILE_MACHINE_ARM64EC.0,
+    ARM64EC = 0xa641,
     /// ARM64X (Mixed ARM64 and ARM64EC)
-    ARM64X = IMAGE_FILE_MACHINE_ARM64X.0,
-}
-
-impl MachineType {
-    fn img_rel_relocation(&self) -> RelocationType {
-        match self {
-            Self::AMD64 => IMAGE_REL_AMD64_ADDR32NB,
-            Self::ARMNT => IMAGE_REL_ARM_ADDR32NB,
-            Self::ARM64 | Self::ARM64EC | Self::ARM64X => IMAGE_REL_ARM64_ADDR32NB,
-            Self::I386 => IMAGE_REL_I386_DIR32NB,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ArchiveMember {
-    name: String,
-    data: Vec<u8>,
+    ARM64X = 0xa64e,
 }
 
 /// Import library flavor
+#[cfg(any(feature = "msvc", feature = "gnu"))]
 #[derive(Debug, Clone, Copy)]
 pub enum Flavor {
     /// MSVC short import library
@@ -63,14 +45,17 @@ pub enum Flavor {
 }
 
 /// Windows import library generator
+#[cfg(any(feature = "msvc", feature = "gnu"))]
 #[derive(Debug, Clone)]
 pub struct ImportLibrary {
     def: ModuleDef,
+    #[cfg_attr(not(feature = "msvc"), allow(dead_code))]
     native_def: Option<ModuleDef>,
     machine: MachineType,
     flavor: Flavor,
 }
 
+#[cfg(any(feature = "msvc", feature = "gnu"))]
 impl ImportLibrary {
     /// Create new import library generator from module definition text content
     pub fn new(def: &str, machine: MachineType, flavor: Flavor) -> Result<Self, Error> {
@@ -147,14 +132,14 @@ impl ImportLibrary {
             }
             #[cfg(not(feature = "msvc"))]
             Flavor::Msvc => Err(Error::new(
-                ErrorKind::Unsupported,
+                std::io::ErrorKind::Unsupported,
                 "MSVC import library unsupported, enable 'msvc' feature to use it",
             )),
             #[cfg(feature = "gnu")]
             Flavor::Gnu => GnuImportLibrary::new(self.def, self.machine).write_to(writer),
             #[cfg(not(feature = "gnu"))]
             Flavor::Gnu => Err(Error::new(
-                ErrorKind::Unsupported,
+                std::io::ErrorKind::Unsupported,
                 "GNU import library unsupported, enable 'gnu' feature to use it",
             )),
         }

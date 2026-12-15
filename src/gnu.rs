@@ -11,7 +11,7 @@ use ar_archive_writer::{
 };
 
 use crate::def::{ModuleDef, ShortExport};
-use crate::{ArchiveMember, MachineType};
+use crate::MachineType;
 
 const JMP_IX86_BYTES: [u8; 8] = [0xff, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90];
 // On i386, `ff 25 disp32` is `jmp dword ptr [disp32]` — an absolute
@@ -38,6 +38,12 @@ const ARM64_RELOCATIONS: [(u64, i64, RelocationType); 2] = [
     (4, 0, IMAGE_REL_ARM64_PAGEOFFSET_12L),
 ];
 
+#[derive(Debug)]
+struct ArchiveMember {
+    name: String,
+    data: Vec<u8>,
+}
+
 impl MachineType {
     fn to_arch(self) -> object::Architecture {
         use object::Architecture::*;
@@ -46,6 +52,15 @@ impl MachineType {
             Self::ARMNT => Arm,
             Self::ARM64 | Self::ARM64EC | Self::ARM64X => Aarch64,
             Self::I386 => I386,
+        }
+    }
+
+    fn img_rel_relocation(&self) -> RelocationType {
+        match self {
+            Self::AMD64 => IMAGE_REL_AMD64_ADDR32NB,
+            Self::ARMNT => IMAGE_REL_ARM_ADDR32NB,
+            Self::ARM64 | Self::ARM64EC | Self::ARM64X => IMAGE_REL_ARM64_ADDR32NB,
+            Self::I386 => IMAGE_REL_I386_DIR32NB,
         }
     }
 }
@@ -498,6 +513,16 @@ impl<'a> ObjectFactory<'a> {
 mod test {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn test_machine_type_values_match_pe_constants() {
+        assert_eq!(MachineType::I386 as u16, IMAGE_FILE_MACHINE_I386.0);
+        assert_eq!(MachineType::ARMNT as u16, IMAGE_FILE_MACHINE_ARMNT.0);
+        assert_eq!(MachineType::AMD64 as u16, IMAGE_FILE_MACHINE_AMD64.0);
+        assert_eq!(MachineType::ARM64 as u16, IMAGE_FILE_MACHINE_ARM64.0);
+        assert_eq!(MachineType::ARM64EC as u16, IMAGE_FILE_MACHINE_ARM64EC.0);
+        assert_eq!(MachineType::ARM64X as u16, IMAGE_FILE_MACHINE_ARM64X.0);
+    }
 
     #[test]
     fn test_gnu_with_bad_input() {

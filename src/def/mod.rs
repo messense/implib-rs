@@ -47,3 +47,23 @@ pub struct ShortExport {
     pub private: bool,
     pub constant: bool,
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_module_def_parse() {
+        let def = ModuleDef::parse(
+            "LIBRARY foo.dll\nEXPORTS\nbar\nbaz DATA\n",
+            MachineType::AMD64,
+        )
+        .unwrap();
+        assert_eq!(def.import_name, "foo.dll");
+        assert_eq!(def.exports.len(), 2);
+        assert_eq!(def.exports[0].name, "bar");
+        assert!(!def.exports[0].data);
+        assert_eq!(def.exports[1].name, "baz");
+        assert!(def.exports[1].data);
+    }
+}
