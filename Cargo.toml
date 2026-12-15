@@ -17,3 +17,6 @@ object = { version = "0.41.0", default-features = false, features = ["pe", "writ
 default = ["msvc", "gnu"]
 msvc = ["dep:ar_archive_writer"]
 gnu = ["dep:ar_archive_writer", "dep:object"]
+
+[dev-dependencies]
+object = { version = "0.41.0", default-features = false, features = ["read_core", "archive", "unaligned"] }

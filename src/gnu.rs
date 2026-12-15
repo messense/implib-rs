@@ -1,7 +1,7 @@
 use std::io::{Error, ErrorKind, Seek, Write};
 
 use object::pe::*;
-use object::write::{Mangling, Object, Relocation, Symbol, SymbolId, SymbolSection};
+use object::write::{Mangling, Object, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
 use object::{
     BinaryFormat, Endianness, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
@@ -61,6 +61,19 @@ impl MachineType {
             Self::ARM64 | Self::ARM64EC | Self::ARM64X => IMAGE_REL_ARM64_ADDR32NB,
             Self::I386 => IMAGE_REL_I386_DIR32NB,
         }
+    }
+}
+
+// The import lookup and address tables contain one pointer-sized entry
+// per import. Its high bit distinguishes an ordinal from a name RVA.
+// https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-lookup-table
+fn append_thunk(obj: &mut Object<'_>, section: SectionId, ordinal: Option<u16>) {
+    if obj.architecture().address_size() == Some(object::AddressSize::U32) {
+        let value = ordinal.map_or(0, |n| IMAGE_ORDINAL_FLAG32 | u32::from(n));
+        obj.append_section_data(section, &value.to_le_bytes(), 4);
+    } else {
+        let value = ordinal.map_or(0, |n| IMAGE_ORDINAL_FLAG64 | u64::from(n));
+        obj.append_section_data(section, &value.to_le_bytes(), 4);
     }
 }
 
@@ -273,8 +286,8 @@ impl<'a> ObjectFactory<'a> {
         };
         obj.add_symbol(iname_sym);
 
-        obj.append_section_data(id4, &[0; 8], 4);
-        obj.append_section_data(id5, &[0; 8], 4);
+        append_thunk(&mut obj, id4, None);
+        append_thunk(&mut obj, id5, None);
 
         let mut import_name_bytes = self.import_name.as_bytes().to_vec();
         import_name_bytes.push(b'\0');
@@ -420,44 +433,18 @@ impl<'a> ObjectFactory<'a> {
         obj.add_relocation(id7, self.make_relocation(0, head_sym, 0, img_rel))
             .map_err(|e| Error::other(e.to_string()))?;
 
-        let id6_sym = obj.section_symbol(id6);
-        let id5_data = if export.no_name {
-            [
-                export.ordinal as u8,
-                (export.ordinal >> 8) as u8,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0x80,
-            ]
-        } else {
-            obj.add_relocation(id5, self.make_relocation(0, id6_sym, 0, img_rel))
-                .map_err(|e| Error::other(e.to_string()))?;
-            [0; 8]
-        };
-        obj.append_section_data(id5, &id5_data, 4);
+        let by_ordinal = export.no_name.then_some(export.ordinal);
+        for section in [id4, id5] {
+            append_thunk(&mut obj, section, by_ordinal);
+        }
 
-        let id4_data = if export.no_name {
-            [
-                export.ordinal as u8,
-                (export.ordinal >> 8) as u8,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0x80,
-            ]
-        } else {
-            obj.add_relocation(id4, self.make_relocation(0, id6_sym, 0, img_rel))
-                .map_err(|e| Error::other(e.to_string()))?;
-            [0; 8]
-        };
-        obj.append_section_data(id4, &id4_data, 4);
+        if by_ordinal.is_none() {
+            let id6_sym = obj.section_symbol(id6);
+            for section in [id4, id5] {
+                obj.add_relocation(section, self.make_relocation(0, id6_sym, 0, img_rel))
+                    .map_err(|e| Error::other(e.to_string()))?;
+            }
 
-        if !export.no_name {
             // Remove i386 mangling added by the def parser.
             let export_name = match self.machine {
                 MachineType::I386 => export.name.strip_prefix('_').unwrap_or(&export.name),
