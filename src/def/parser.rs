@@ -13,6 +13,7 @@ enum TokenKind {
     Unknown,
     Eof,
     Identifier,
+    UnterminatedString,
     Comma,
     Equal,
     EqualEqual,
@@ -89,17 +90,17 @@ impl<'a> Iterator for Lexer<'a> {
                     value: Some(","),
                 }),
                 '"' => {
-                    let mut end = i + 1;
-                    for (j, next_c) in self.chars.by_ref() {
-                        if next_c == '"' {
-                            end = j;
-                            break;
-                        }
+                    let start = i + 1;
+                    match self.chars.find(|&(_, c)| c == '"') {
+                        Some((end, _)) => Some(Token {
+                            kind: TokenKind::Identifier,
+                            value: Some(&self.text[start..end]),
+                        }),
+                        None => Some(Token {
+                            kind: TokenKind::UnterminatedString,
+                            value: None,
+                        }),
                     }
-                    Some(Token {
-                        kind: TokenKind::Identifier,
-                        value: Some(self.text[i + 1..end].trim()),
-                    })
                 }
                 _ => {
                     let mut end = i + c.len_utf8();
@@ -173,6 +174,12 @@ impl<'a> Parser<'a> {
         let token = self.read();
         match token.kind {
             TokenKind::Eof => return Ok(true),
+            TokenKind::UnterminatedString => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "unterminated quoted string",
+                ));
+            }
             TokenKind::KwExports => loop {
                 let next = self.read();
                 if next.kind != TokenKind::Identifier {
@@ -443,6 +450,22 @@ mod test {
             let input = format!("EXPORTS foo {ordinal}\n");
             let err = ModuleDef::parse(&input, MachineType::AMD64).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn quoted_identifiers() {
+        let def = ModuleDef::parse(r#"LIBRARY " foo.dll ""#, MachineType::AMD64).unwrap();
+        assert_eq!(def.import_name, " foo.dll ");
+
+        for input in [
+            r#"EXPORTS "foo"#,
+            r#"EXPORTS foo == "bar"#,
+            r#"EXPORTS foo "@7"#,
+            r#"EXPORTS foo @ "7"#,
+        ] {
+            let error = ModuleDef::parse(input, MachineType::AMD64).expect_err(input);
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{input}: {error}");
         }
     }
 
