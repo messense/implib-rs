@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use implib::{Flavor, ImportLibrary, MachineType};
 use object::read::{archive::ArchiveFile, coff::CoffFile};
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol};
 
 fn archive_bytes(lib: ImportLibrary, case: &str) -> Vec<u8> {
     let mut writer = Cursor::new(Vec::new());
@@ -47,6 +47,43 @@ fn foo_dll_objects<'a>(data: &'a [u8], case: &str) -> Vec<(&'a str, CoffFile<'a>
         "{case}: expected foo.dll in .idata$7, found {names:?}"
     );
     members
+}
+
+#[test]
+fn constant_symbols() {
+    for (flags, has_stub) in [
+        ("CONSTANT", true),
+        ("DATA CONSTANT", false),
+        ("CONSTANT DATA", false),
+    ] {
+        let def = format!("LIBRARY foo.dll\nEXPORTS value {flags}");
+        let lib = ImportLibrary::new(&def, MachineType::AMD64, Flavor::Gnu)
+            .unwrap_or_else(|err| panic!("{flags}: {err}"));
+        let bytes = archive_bytes(lib, flags);
+        let members = foo_dll_objects(&bytes, flags);
+        let defines = |obj: &CoffFile, name: &str| {
+            obj.symbols()
+                .any(|s| s.is_global() && s.is_definition() && s.name() == Ok(name))
+        };
+        let (_, obj) = members
+            .iter()
+            .find(|(_, obj)| defines(obj, "__imp_value"))
+            .unwrap_or_else(|| panic!("{flags}: missing __imp_value"));
+        assert_eq!(
+            defines(obj, "value"),
+            has_stub,
+            "{flags}: public symbol value"
+        );
+        let text = obj
+            .section_by_name(".text")
+            .unwrap_or_else(|| panic!("{flags}: missing .text"));
+        assert_eq!(text.size() != 0, has_stub, "{flags}: jump stub");
+        assert_eq!(
+            text.relocations().count(),
+            usize::from(has_stub),
+            "{flags}: jump relocation"
+        );
+    }
 }
 
 #[test]
@@ -192,4 +229,62 @@ fn independent_import_libraries() {
             );
         }
     }
+}
+
+#[test]
+fn explicit_imports() {
+    use implib::{Import, ImportKind, Lookup};
+
+    // The linker symbol and the DLL export need not be the same, even
+    // after accounting for i386's leading underscore.
+    let imports = [
+        Import {
+            symbol: "_foo@4",
+            kind: ImportKind::Function,
+            lookup: Lookup::Name {
+                name: "foo",
+                hint: Some(0x1234),
+            },
+        },
+        Import {
+            symbol: "_value",
+            kind: ImportKind::Data,
+            lookup: Lookup::Ordinal(0),
+        },
+    ];
+    let mut out = Cursor::new(Vec::new());
+    ImportLibrary::from_imports("foo.dll", MachineType::I386, Flavor::Gnu, imports)
+        .write_to(&mut out)
+        .expect("write explicit i386 imports");
+    let members = foo_dll_objects(out.get_ref(), "explicit i386 imports");
+    let object = |symbol: &str| {
+        members
+            .iter()
+            .find(|(_, o)| o.symbol_by_name(symbol).is_some())
+            .unwrap_or_else(|| panic!("missing i386 symbol {symbol}"))
+    };
+    let (name, function) = object("_foo@4");
+    assert!(
+        function.symbol_by_name("__imp__foo@4").is_some(),
+        "{name}: missing import pointer"
+    );
+    let section = function
+        .section_by_name(".idata$6")
+        .expect("missing function hint/name");
+    assert_eq!(
+        section.data().expect("read hint/name"),
+        b"\x34\x12foo\0",
+        "{name}: hint/name"
+    );
+    let (name, data) = object("__imp__value");
+    assert!(
+        data.symbol_by_name("_value").is_none(),
+        "{name}: unexpected data thunk"
+    );
+    let section = data.section_by_name(".idata$5").expect("missing data IAT");
+    assert_eq!(
+        section.data().expect("read IAT"),
+        0x8000_0000u32.to_le_bytes(),
+        "{name}: ordinal zero"
+    );
 }

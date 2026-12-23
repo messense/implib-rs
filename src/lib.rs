@@ -10,8 +10,6 @@ mod gnu;
 #[cfg(feature = "msvc")]
 mod msvc;
 
-#[cfg(feature = "msvc")]
-use self::msvc::MsvcImportLibrary;
 #[cfg(any(feature = "msvc", feature = "gnu"))]
 use crate::def::ModuleDef;
 
@@ -42,81 +40,118 @@ pub enum Flavor {
     Gnu,
 }
 
-/// Windows import library generator
+/// The symbol an import library provides and how the loader resolves it.
+/// Use borrowed names when the caller already owns the strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import<S = String> {
+    /// Decorated linker symbol, without the import pointer prefix `__imp_`.
+    pub symbol: S,
+    pub kind: ImportKind,
+    pub lookup: Lookup<S>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKind {
+    Function,
+    Data,
+    /// MSVC treats CONSTANT as a distinct import type. GNU only checks
+    /// whether DATA was also specified when deciding to emit a jump stub.
+    Constant {
+        data: bool,
+    },
+}
+
+#[cfg(any(feature = "gnu", feature = "msvc"))]
+impl ImportKind {
+    fn is_data(self) -> bool {
+        matches!(self, Self::Data | Self::Constant { data: true })
+    }
+}
+
+/// How the Windows loader resolves an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup<S = String> {
+    /// Use the format's default spelling for this symbol. For example,
+    /// MSVC imports the ARM64EC function `#foo` from the DLL as `foo`.
+    BySymbol { hint: Option<u16> },
+    /// The exact DLL export name and the optional ordinal hint.
+    Name { name: S, hint: Option<u16> },
+    /// A .def `==` target. MSVC can reuse an existing import as a weak alias.
+    Alias { target: S, hint: Option<u16> },
+    /// Look up the ordinal without emitting a hint/name entry.
+    Ordinal(u16),
+}
+
+/// Windows import library generator.
 #[cfg(any(feature = "msvc", feature = "gnu"))]
 #[derive(Debug, Clone)]
-pub struct ImportLibrary {
-    def: ModuleDef,
-    #[cfg_attr(not(feature = "msvc"), allow(dead_code))]
-    native_def: Option<ModuleDef>,
+pub struct ImportLibrary<S = String> {
+    name: S,
     machine: MachineType,
     flavor: Flavor,
+    imports: Vec<Import<S>>,
+    native_imports: Vec<Import<S>>,
     #[cfg_attr(not(feature = "gnu"), allow(dead_code))]
     gnu_import_id: Option<u128>,
 }
 
 #[cfg(any(feature = "msvc", feature = "gnu"))]
 impl ImportLibrary {
-    /// Create new import library generator from module definition text content
+    /// Parse a module definition and build its import library.
     pub fn new(def: &str, machine: MachineType, flavor: Flavor) -> Result<Self, Error> {
         let def = ModuleDef::parse(def, machine)?;
         Ok(Self::from_def(def, machine, flavor))
     }
 
-    /// Create new ARM64X import library generator from two module definition
-    /// text contents: `def` describes the ARM64EC/x64-compatible exports and
-    /// `native_def` describes the pure ARM64 exports. The resulting archive
-    /// can be linked from both ARM64 and ARM64EC consumers.
+    /// Combine the ARM64EC and native ARM64 exports in an ARM64X library.
     pub fn new_arm64x(def: &str, native_def: &str, flavor: Flavor) -> Result<Self, Error> {
         let def = ModuleDef::parse(def, MachineType::ARM64EC)?;
         let native_def = ModuleDef::parse(native_def, MachineType::ARM64)?;
-        Ok(Self::from_defs(
-            def,
-            Some(native_def),
-            MachineType::ARM64X,
-            flavor,
-        ))
+        let (name, imports) = def.into_imports();
+        let (_, native) = native_def.into_imports();
+        Ok(Self::from_arm64x_imports(name, flavor, imports, native))
     }
 
-    /// Create new import library generator from `ModuleDef`
+    /// Build an import library from a parsed module definition.
     pub fn from_def(def: ModuleDef, machine: MachineType, flavor: Flavor) -> Self {
-        Self::from_defs(def, None, machine, flavor)
+        let (name, imports) = def.into_imports();
+        Self::from_imports(name, machine, flavor, imports)
     }
+}
 
-    /// Create new import library generator from a primary `ModuleDef` and an
-    /// optional native `ModuleDef`. The native def is only meaningful for
-    /// `MachineType::ARM64X`; for other machine types it is ignored.
-    pub fn from_defs(
-        mut def: ModuleDef,
-        native_def: Option<ModuleDef>,
+#[cfg(any(feature = "msvc", feature = "gnu"))]
+impl<S: AsRef<str> + Into<String>> ImportLibrary<S> {
+    /// Use already resolved symbols and DLL lookup names verbatim.
+    ///
+    /// For example, to import an i386 stdcall function exported without its
+    /// argument size (as with `dlltool --kill-at`), use `_foo@4` for the symbol
+    /// and `foo` for the DLL lookup name.
+    pub fn from_imports(
+        name: S,
         machine: MachineType,
         flavor: Flavor,
+        imports: impl IntoIterator<Item = Import<S>>,
     ) -> Self {
-        // If ext_name is set (if the "ext_name = name" syntax was used), overwrite
-        // name with ext_name and clear ext_name. When only creating an import
-        // library and not linking, the internal name is irrelevant.
-        for export in &mut def.exports {
-            if let Some(ext_name) = export.ext_name.take() {
-                export.name = ext_name;
-            }
-        }
-        let native_def = native_def.map(|mut nd| {
-            for export in &mut nd.exports {
-                if let Some(ext_name) = export.ext_name.take() {
-                    export.name = ext_name;
-                }
-            }
-            nd
-        });
-        // Skipped i386 handling
-        // See https://github.com/llvm/llvm-project/blob/09c2b7c35af8c4bad39f03e9f60df8bd07323028/llvm/lib/ToolDrivers/llvm-dlltool/DlltoolDriver.cpp#L197-L212
-        ImportLibrary {
-            def,
-            native_def,
+        Self {
+            name,
             machine,
             flavor,
+            imports: imports.into_iter().collect(),
+            native_imports: Vec::new(),
             gnu_import_id: None,
         }
+    }
+
+    /// Supply the ARM64EC and native ARM64 imports of a hybrid library.
+    pub fn from_arm64x_imports(
+        name: S,
+        flavor: Flavor,
+        imports: impl IntoIterator<Item = Import<S>>,
+        native: impl IntoIterator<Item = Import<S>>,
+    ) -> Self {
+        let mut library = Self::from_imports(name, MachineType::ARM64X, flavor, imports);
+        library.native_imports = native.into_iter().collect();
+        library
     }
 
     /// Give a GNU import library distinct internal symbols and archive member names.
@@ -137,25 +172,45 @@ impl ImportLibrary {
 
     /// Get import library name
     pub fn import_name(&self) -> &str {
-        &self.def.import_name
+        self.name.as_ref()
     }
 
     /// Write out the import library
     pub fn write_to<W: Write + Seek>(self, writer: &mut W) -> Result<(), Error> {
+        fn check_name(name: &str, kind: &str) -> Result<(), Error> {
+            if name.contains('\0') {
+                return Err(Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{kind} contains null byte"),
+                ));
+            }
+            Ok(())
+        }
+        check_name(self.name.as_ref(), "DLL name")?;
+        for import in self.imports.iter().chain(&self.native_imports) {
+            if import.symbol.as_ref().is_empty() {
+                return Err(Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "empty linker symbol",
+                ));
+            }
+            check_name(import.symbol.as_ref(), "linker symbol")?;
+            match &import.lookup {
+                Lookup::Name { name, hint: _ } => check_name(name.as_ref(), "DLL export name")?,
+                Lookup::Alias { target, hint: _ } => check_name(target.as_ref(), "alias target")?,
+                Lookup::BySymbol { hint: _ } | Lookup::Ordinal(_) => {}
+            }
+        }
         match self.flavor {
             #[cfg(feature = "msvc")]
-            Flavor::Msvc => {
-                MsvcImportLibrary::new(self.def, self.native_def, self.machine).write_to(writer)
-            }
+            Flavor::Msvc => msvc::write_import_library(self, writer),
             #[cfg(not(feature = "msvc"))]
             Flavor::Msvc => Err(Error::new(
                 std::io::ErrorKind::Unsupported,
                 "MSVC import library unsupported, enable 'msvc' feature to use it",
             )),
             #[cfg(feature = "gnu")]
-            Flavor::Gnu => {
-                gnu::write_import_library(&self.def, self.machine, self.gnu_import_id, writer)
-            }
+            Flavor::Gnu => gnu::write_import_library(self, writer),
             #[cfg(not(feature = "gnu"))]
             Flavor::Gnu => Err(Error::new(
                 std::io::ErrorKind::Unsupported,
