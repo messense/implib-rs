@@ -1,7 +1,7 @@
 use std::io::Error;
 
 use self::parser::Parser;
-use crate::MachineType;
+use crate::{Import, Lookup, MachineType};
 
 mod parser;
 
@@ -45,9 +45,6 @@ impl ParseOptions {
 /// Simple .DEF file parser
 #[derive(Debug, Clone, Default)]
 pub struct ModuleDef {
-    /// Decoration applied when parsing the exports. For hand-built definitions,
-    /// disable underscore insertion if the names are already DLL export names.
-    pub parse_options: ParseOptions,
     pub exports: Vec<ShortExport>,
     pub import_name: String,
     pub image_base: u64,
@@ -62,6 +59,15 @@ pub struct ModuleDef {
 }
 
 impl ModuleDef {
+    /// The DLL name and its public imports, in declaration order.
+    pub fn into_imports(self) -> (String, impl Iterator<Item = Import>) {
+        let imports = self
+            .exports
+            .into_iter()
+            .filter_map(ShortExport::into_import);
+        (self.import_name, imports)
+    }
+
     pub fn parse(def: &str, machine: MachineType) -> Result<ModuleDef, Error> {
         Self::parse_with_options(def, machine, ParseOptions::default())
     }
@@ -75,30 +81,41 @@ impl ModuleDef {
     }
 }
 
-/// COFF short export
+/// One EXPORTS entry. The import library uses the public symbol, while a
+/// linker producing the DLL may also need the internal name.
 #[derive(Debug, Clone)]
 pub struct ShortExport {
-    /// The name of the export as specified in the .def file or on the command
-    /// line, i.e. "foo" in "/EXPORT:foo", and "bar" in "/EXPORT:foo=bar"
-    pub name: String,
-    /// The external, exported name. Only non-empty when export renaming is in
-    /// effect, i.e. "foo" in "/EXPORT:foo=bar".
-    pub ext_name: Option<String>,
-    /// The real, mangled symbol name from the object file.
-    pub symbol_name: String,
-    /// Creates a weak alias. This is the name of the weak aliasee. In a .def
-    /// file, this is "baz" in "EXPORTS\nfoo = bar == baz".
-    pub alias_target: String,
-    pub ordinal: u16,
-    pub no_name: bool,
-    pub data: bool,
+    /// The declared name and lookup before applying PRIVATE and `==`.
+    pub import: Import,
+    /// The decorated right-hand side of `public = internal`.
+    pub internal_name: Option<String>,
+    /// The exact target of `==`, including an explicitly empty string.
+    pub alias_target: Option<String>,
     pub private: bool,
-    pub constant: bool,
+}
+
+impl ShortExport {
+    /// Resolve the public import, omitting PRIVATE exports.
+    pub fn into_import(self) -> Option<Import> {
+        if self.private {
+            return None;
+        }
+        let mut import = self.import;
+        // LLVM only overrides the import name for a nonempty target.
+        // https://github.com/llvm/llvm-project/blob/d99c71a30/llvm/lib/Object/COFFImportFile.cpp#L723-L729
+        if let Some(target) = self.alias_target.filter(|s| !s.is_empty()) {
+            if let Lookup::Name { hint, name: _ } | Lookup::BySymbol { hint } = import.lookup {
+                import.lookup = Lookup::Alias { target, hint };
+            }
+        }
+        Some(import)
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::ImportKind;
 
     #[test]
     fn test_module_def_parse() {
@@ -109,10 +126,10 @@ mod test {
         .unwrap();
         assert_eq!(def.import_name, "foo.dll");
         assert_eq!(def.exports.len(), 2);
-        assert_eq!(def.exports[0].name, "bar");
-        assert!(!def.exports[0].data);
-        assert_eq!(def.exports[1].name, "baz");
-        assert!(def.exports[1].data);
+        assert_eq!(def.exports[0].import.symbol, "bar");
+        assert_eq!(def.exports[0].import.kind, ImportKind::Function);
+        assert_eq!(def.exports[1].import.symbol, "baz");
+        assert_eq!(def.exports[1].import.kind, ImportKind::Data);
     }
 
     #[test]
@@ -123,13 +140,13 @@ mod test {
         )
         .unwrap();
         assert_eq!(def.exports.len(), 5);
-        assert_eq!(def.exports[0].name, "_foo");
-        assert_eq!(def.exports[0].ext_name, None);
-        assert_eq!(def.exports[1].name, "_internal");
-        assert_eq!(def.exports[1].ext_name.as_deref(), Some("_ext"));
-        assert_eq!(def.exports[2].name, "@fast");
-        assert_eq!(def.exports[3].name, "?cpp");
-        assert_eq!(def.exports[4].name, "std@4");
+        assert_eq!(def.exports[0].import.symbol, "_foo");
+        assert_eq!(def.exports[0].internal_name, None);
+        assert_eq!(def.exports[1].import.symbol, "_ext");
+        assert_eq!(def.exports[1].internal_name.as_deref(), Some("_internal"));
+        assert_eq!(def.exports[2].import.symbol, "@fast");
+        assert_eq!(def.exports[3].import.symbol, "?cpp");
+        assert_eq!(def.exports[4].import.symbol, "std@4");
     }
 
     #[test]
@@ -141,13 +158,13 @@ mod test {
         )
         .unwrap();
         assert_eq!(def.exports.len(), 5);
-        assert_eq!(def.exports[0].name, "foo");
-        assert_eq!(def.exports[0].ext_name, None);
-        assert_eq!(def.exports[1].name, "internal");
-        assert_eq!(def.exports[1].ext_name.as_deref(), Some("ext"));
-        assert_eq!(def.exports[2].name, "@fast");
-        assert_eq!(def.exports[3].name, "?cpp");
-        assert_eq!(def.exports[4].name, "std@4");
+        assert_eq!(def.exports[0].import.symbol, "foo");
+        assert_eq!(def.exports[0].internal_name, None);
+        assert_eq!(def.exports[1].import.symbol, "ext");
+        assert_eq!(def.exports[1].internal_name.as_deref(), Some("internal"));
+        assert_eq!(def.exports[2].import.symbol, "@fast");
+        assert_eq!(def.exports[3].import.symbol, "?cpp");
+        assert_eq!(def.exports[4].import.symbol, "std@4");
     }
 
     #[test]
@@ -161,7 +178,7 @@ mod test {
             )
             .unwrap();
             assert_eq!(def.exports.len(), 1);
-            assert_eq!(def.exports[0].name, "foo");
+            assert_eq!(def.exports[0].import.symbol, "foo");
         }
     }
 }

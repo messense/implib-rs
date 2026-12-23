@@ -3,7 +3,7 @@ use std::iter::Peekable;
 use std::str::CharIndices;
 
 use super::{ModuleDef, ParseOptions, ShortExport};
-use crate::MachineType;
+use crate::{Import, ImportKind, Lookup, MachineType};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -145,6 +145,7 @@ pub struct Parser<'a> {
     stack: Vec<Token<'a>>,
     def: ModuleDef,
     machine: MachineType,
+    options: ParseOptions,
 }
 
 impl<'a> Parser<'a> {
@@ -152,10 +153,8 @@ impl<'a> Parser<'a> {
         Parser {
             lexer: Lexer::new(text),
             stack: Vec::new(),
-            def: ModuleDef {
-                parse_options: options,
-                ..ModuleDef::default()
-            },
+            def: ModuleDef::default(),
+            options,
             machine,
         }
     }
@@ -239,25 +238,24 @@ impl<'a> Parser<'a> {
 
     fn parse_export(&mut self, name: &str) -> Result<ShortExport> {
         let token = self.read();
-        let (name, ext_name) = if token.kind == TokenKind::Equal {
+        let internal_name = if token.kind == TokenKind::Equal {
             let target = self.read_export_target()?;
-            (target, Some(name))
+            Some(target)
         } else {
             self.stack.push(token);
-            (name, None)
+            None
         };
 
         // A bare export is a public function imported by name, with no weak
-        // alias and a zero hint. Only NONAME makes the ordinal the lookup key.
+        // alias or ordinal. Only NONAME makes the ordinal the lookup key.
         // As in LLVM, repeated flags stay set and later assignments overwrite
         // earlier ones. The parser does not require unique modifiers.
         // https://github.com/llvm/llvm-project/blob/09c2b7c35/llvm/lib/Object/COFFModuleDefinition.cpp#L244-L289
-        let mut alias_target = "";
-        let mut ordinal = 0;
-        let mut no_name = false;
+        let mut alias_target = None;
+        let mut lookup = Lookup::BySymbol { hint: None };
         let mut data = false;
-        let mut private = false;
         let mut constant = false;
+        let mut private = false;
         loop {
             let token = self.read();
             if let Some(suffix) = token.value.and_then(|s| s.strip_prefix('@')) {
@@ -277,18 +275,22 @@ impl<'a> Parser<'a> {
                     self.stack.push(token);
                     break;
                 };
-                ordinal = digits.parse().map_err(|error| {
+                let number = digits.parse().map_err(|error| {
                     Error::new(
                         ErrorKind::InvalidInput,
                         format!("invalid ordinal {digits}: {error}"),
                     )
                 })?;
                 let token = self.read();
-                if token.kind == TokenKind::KwNoname {
-                    no_name = true;
-                } else {
+                let noname = token.kind == TokenKind::KwNoname;
+                if !noname {
                     self.stack.push(token);
                 }
+                lookup = if noname || matches!(lookup, Lookup::Ordinal(_)) {
+                    Lookup::Ordinal(number)
+                } else {
+                    Lookup::BySymbol { hint: Some(number) }
+                };
                 continue;
             }
 
@@ -303,7 +305,8 @@ impl<'a> Parser<'a> {
                     private = true;
                 }
                 TokenKind::EqualEqual => {
-                    alias_target = self.read_export_target()?;
+                    let target = self.read_export_target()?;
+                    alias_target = Some(target);
                     // Skipped mingw i386 handling
                     // See https://github.com/llvm/llvm-project/blob/09c2b7c35af8c4bad39f03e9f60df8bd07323028/llvm/lib/Object/COFFModuleDefinition.cpp#L282-L283
                 }
@@ -314,23 +317,39 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let kind = if constant {
+            ImportKind::Constant { data }
+        } else if data {
+            ImportKind::Data
+        } else {
+            ImportKind::Function
+        };
         let decorate = |name: &str| {
-            if self.def.parse_options.should_prefix(self.machine, name) {
+            if self.options.should_prefix(self.machine, name) {
                 format!("_{name}")
             } else {
                 name.to_owned()
             }
         };
+        let symbol = decorate(name);
+        // Retain the DLL spelling when adding an i386 linker prefix.
+        if symbol != name {
+            if let Lookup::BySymbol { hint } = lookup {
+                lookup = Lookup::Name {
+                    name: name.to_owned(),
+                    hint,
+                };
+            }
+        }
         Ok(ShortExport {
-            name: decorate(name),
-            ext_name: ext_name.map(decorate),
-            symbol_name: String::new(),
-            alias_target: alias_target.to_owned(),
-            ordinal,
-            no_name,
-            data,
+            import: Import {
+                symbol,
+                kind,
+                lookup,
+            },
+            internal_name: internal_name.map(decorate),
+            alias_target: alias_target.map(str::to_owned),
             private,
-            constant,
         })
     }
 
@@ -432,18 +451,20 @@ mod test {
     #[test]
     fn test_export_ordinals() {
         let def = ModuleDef::parse(
-            "EXPORTS\nfoo @10 NONAME\nbar @ 11\n@fast@4\n",
+            "EXPORTS\nfoo @10 NONAME\nbar @ 11\n@fast@4\nzero @0\nagain @1 NONAME @2\n",
             MachineType::AMD64,
         )
         .unwrap();
-        let actual: Vec<_> = def
-            .exports
-            .iter()
-            .map(|export| (export.name.as_str(), export.ordinal, export.no_name))
-            .collect();
+        let lookups: Vec<_> = def.exports.into_iter().map(|e| e.import.lookup).collect();
         assert_eq!(
-            actual,
-            [("foo", 10, true), ("bar", 11, false), ("@fast@4", 0, false)]
+            lookups,
+            [
+                Lookup::Ordinal(10),
+                Lookup::BySymbol { hint: Some(11) },
+                Lookup::BySymbol { hint: None },
+                Lookup::BySymbol { hint: Some(0) },
+                Lookup::Ordinal(2),
+            ]
         );
 
         for ordinal in ["@65536", "@ 65536"] {
@@ -484,9 +505,9 @@ mod test {
                 .unwrap_or_else(|err| panic!("{input}: {err}"));
             assert_eq!(def.exports.len(), 1, "{input}: {:?}", def.exports);
             let export = &def.exports[0];
-            assert_eq!(export.name, "bar", "{input}");
-            assert_eq!(export.ext_name.as_deref(), Some("foo"), "{input}");
-            assert_eq!(export.alias_target, "baz", "{input}");
+            assert_eq!(export.internal_name.as_deref(), Some("bar"), "{input}");
+            assert_eq!(export.import.symbol, "foo", "{input}");
+            assert_eq!(export.alias_target.as_deref(), Some("baz"), "{input}");
         }
     }
 
@@ -626,14 +647,14 @@ PyBytesIter_Type DATA"#,
         .unwrap();
         assert_eq!(def.import_name, "python310.dll");
         assert_eq!(def.exports.len(), 4);
-        assert_eq!(def.exports[0].name, "PyAIter_Check");
-        assert!(!def.exports[0].data);
-        assert_eq!(def.exports[1].name, "PyArg_Parse");
-        assert!(!def.exports[1].data);
-        assert_eq!(def.exports[2].name, "PyByteArray_Type");
-        assert!(def.exports[2].data);
-        assert_eq!(def.exports[3].name, "PyBytesIter_Type");
-        assert!(def.exports[3].data);
+        assert_eq!(def.exports[0].import.symbol, "PyAIter_Check");
+        assert_eq!(def.exports[0].import.kind, ImportKind::Function);
+        assert_eq!(def.exports[1].import.symbol, "PyArg_Parse");
+        assert_eq!(def.exports[1].import.kind, ImportKind::Function);
+        assert_eq!(def.exports[2].import.symbol, "PyByteArray_Type");
+        assert_eq!(def.exports[2].import.kind, ImportKind::Data);
+        assert_eq!(def.exports[3].import.symbol, "PyBytesIter_Type");
+        assert_eq!(def.exports[3].import.kind, ImportKind::Data);
     }
 
     #[test]
