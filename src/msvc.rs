@@ -2,6 +2,7 @@ use std::io::{Error, Seek, Write};
 
 use ar_archive_writer::{COFFShortExport, MachineTypes};
 
+use crate::def::ShortExport;
 use crate::{Import, ImportKind, ImportLibrary, Lookup, MachineType};
 
 impl MachineType {
@@ -38,6 +39,21 @@ fn coff_export<S: Into<String>>(import: Import<S>) -> COFFShortExport {
         data: import.kind.is_data(),
         private: false,
         constant: matches!(import.kind, ImportKind::Constant { .. }),
+    }
+}
+
+impl From<ShortExport> for COFFShortExport {
+    fn from(export: ShortExport) -> Self {
+        let mut coff = coff_export(export.import);
+        if let Some(internal) = export.internal_name {
+            coff.ext_name = Some(coff.name);
+            coff.name = internal;
+        }
+        // Keep the declaration for callers that supply their own name policy.
+        coff.export_as = None;
+        coff.import_name = export.alias_target.filter(|name| !name.is_empty());
+        coff.private = export.private;
+        coff
     }
 }
 
