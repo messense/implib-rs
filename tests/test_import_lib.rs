@@ -192,6 +192,34 @@ fn test_import_library_msvc_i386_no_leading_underscores() {
 
 #[cfg(feature = "msvc")]
 #[test]
+fn convert_short_exports() {
+    use ar_archive_writer::COFFShortExport;
+    use implib::def::ModuleDef;
+
+    let def = ModuleDef::parse(
+        "EXPORTS\nfoo=internal==target DATA\nbar @0 NONAME\nbaz DATA CONSTANT\n",
+        MachineType::AMD64,
+    )
+    .expect("parse renamed data, an ordinal import and a constant");
+    let exports: Vec<COFFShortExport> = def.exports.into_iter().map(Into::into).collect();
+    let [data, ordinal, constant] = exports.as_slice() else {
+        panic!("expected three COFF exports, got {}", exports.len());
+    };
+    assert_eq!(data.name, "internal");
+    assert_eq!(data.ext_name.as_deref(), Some("foo"));
+    assert_eq!(data.import_name.as_deref(), Some("target"));
+    assert!(data.data, "lost DATA on foo");
+    assert!(!data.noname, "foo must use name lookup");
+    assert!(ordinal.noname, "lost NONAME on bar");
+    assert_eq!(ordinal.ordinal, 0);
+    assert_eq!(ordinal.import_name, None);
+    assert_eq!(ordinal.symbol_name, None);
+    assert!(constant.data, "lost DATA on baz");
+    assert!(constant.constant, "lost CONSTANT on baz");
+}
+
+#[cfg(feature = "msvc")]
+#[test]
 fn quoted_alias_targets() {
     use implib::def::ModuleDef;
 
