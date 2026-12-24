@@ -12,7 +12,7 @@ Add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-implib = "0.7"
+implib = "0.8"
 ```
 
 ## License
