@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Error, Seek, Write};
 
 use object::pe::*;
@@ -76,8 +77,52 @@ fn append_thunk(obj: &mut Object<'_>, section: SectionId, ordinal: Option<u16>) 
     }
 }
 
+fn resolve_ordinal_aliases<S: AsRef<str>>(imports: &mut [Import<S>], machine: MachineType) {
+    if matches!(machine, MachineType::ARM64EC | MachineType::ARM64X)
+        || !imports
+            .iter()
+            .any(|i| matches!(i.lookup, Lookup::Alias { .. }))
+    {
+        return;
+    }
+
+    // LLVM resolves deferred aliases against linker symbols, including the
+    // i386 prefix. GNU members encode the target ordinal directly instead.
+    let ordinals: HashMap<_, _> = imports
+        .iter()
+        .filter_map(|i| match i.lookup {
+            Lookup::Ordinal(n) => Some((i.symbol.as_ref().to_owned(), n)),
+            _ => None,
+        })
+        .collect();
+    for import in imports {
+        let Lookup::Alias { target, .. } = &import.lookup else {
+            continue;
+        };
+        let target = target.as_ref();
+        let Some(&ordinal) = ordinals.get(target) else {
+            continue;
+        };
+        let symbol = import.symbol.as_ref();
+        // LLVM prefers a direct name encoding to a weak alias when possible.
+        if machine == MachineType::I386 {
+            let unprefixed = symbol.strip_prefix(['?', '@', '_']).unwrap_or(symbol);
+            if target == unprefixed
+                || unprefixed
+                    .split_once('@')
+                    .is_some_and(|(name, _)| name == target)
+            {
+                continue;
+            }
+        }
+        if symbol != target {
+            import.lookup = Lookup::Ordinal(ordinal);
+        }
+    }
+}
+
 pub(super) fn write_import_library<S: AsRef<str>, W: Write + Seek>(
-    library: ImportLibrary<S>,
+    mut library: ImportLibrary<S>,
     writer: &mut W,
 ) -> Result<(), Error> {
     if !library.native_imports.is_empty() {
@@ -86,6 +131,7 @@ pub(super) fn write_import_library<S: AsRef<str>, W: Write + Seek>(
             "hybrid ARM64X import libraries require MSVC format",
         ));
     }
+    resolve_ordinal_aliases(&mut library.imports, library.machine);
     let factory = ObjectFactory::new(
         library.name.as_ref(),
         library.machine,

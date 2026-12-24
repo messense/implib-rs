@@ -128,6 +128,51 @@ fn import_table_entries() {
 }
 
 #[test]
+fn alias_to_ordinal_uses_the_linker_symbol() {
+    for (machine, symbol, target, ordinal) in [
+        (MachineType::AMD64, "__imp_renamed", "exported_name", true),
+        (MachineType::I386, "__imp__renamed", "exported_name", false),
+        (MachineType::I386, "__imp__renamed", "_exported_name", true),
+    ] {
+        for operator in ["==", "EXPORTAS"] {
+            // The target may be declared after its alias.
+            let def = format!(
+                "LIBRARY foo.dll\nEXPORTS\nrenamed {operator} {target}\nexported_name @7 NONAME"
+            );
+            let lib = ImportLibrary::new(&def, machine, Flavor::Gnu).unwrap();
+            let bytes = archive_bytes(lib, &def);
+            let members = foo_dll_objects(&bytes, &def);
+            let (_, obj) = members
+                .iter()
+                .find(|(_, obj)| obj.symbol_by_name(symbol).is_some())
+                .unwrap();
+            let by_ordinal = ordinal && operator == "==";
+            for table in [".idata$4", ".idata$5"] {
+                let section = obj.section_by_name(table).unwrap();
+                let expected = match (by_ordinal, machine) {
+                    (true, MachineType::AMD64) => 0x8000_0000_0000_0007u64.to_le_bytes().to_vec(),
+                    (true, _) => 0x8000_0007u32.to_le_bytes().to_vec(),
+                    (false, MachineType::AMD64) => vec![0; 8],
+                    (false, _) => vec![0; 4],
+                };
+                assert_eq!(
+                    section.data().unwrap(),
+                    expected,
+                    "{machine:?} {table}: {def}"
+                );
+                assert_eq!(section.relocations().count(), usize::from(!by_ordinal));
+            }
+            let names = obj.section_by_name(".idata$6").unwrap().data().unwrap();
+            if by_ordinal {
+                assert!(names.is_empty());
+            } else {
+                assert_eq!(names, format!("\0\0{target}\0").as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn i386_export_names() {
     use implib::def::{ModuleDef, ParseOptions};
 
@@ -135,6 +180,14 @@ fn i386_export_names() {
         (true, "foo", "__imp__foo", "foo"),
         (true, "_foo", "__imp___foo", "_foo"),
         (true, "_foo@4", "__imp__foo@4", "_foo@4"),
+        // Undecorating the symbol gives the requested name directly, so
+        // LLVM doesn't defer this alias to the matching ordinal import.
+        (
+            true,
+            "__foo@4 == _foo\nfoo @7 NONAME",
+            "__imp___foo@4",
+            "_foo",
+        ),
         (false, "foo", "__imp_foo", "foo"),
         (false, "_foo DATA", "__imp__foo", "_foo"),
         (false, "_foo = internal", "__imp__foo", "_foo"),

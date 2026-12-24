@@ -76,7 +76,8 @@ pub enum Lookup<S = String> {
     BySymbol { hint: Option<u16> },
     /// The exact DLL export name and the optional ordinal hint.
     Name { name: S, hint: Option<u16> },
-    /// A .def `==` target. MSVC can reuse an existing import as a weak alias.
+    /// A .def `==` target. MSVC can reuse an existing import as a weak alias;
+    /// GNU encodes a matching ordinal directly in the alias's import tables.
     Alias { target: S, hint: Option<u16> },
     /// Look up the ordinal without emitting a hint/name entry.
     Ordinal(u16),
