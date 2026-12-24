@@ -220,6 +220,36 @@ fn convert_short_exports() {
 
 #[cfg(feature = "msvc")]
 #[test]
+fn convert_export_as_i386() {
+    use ar_archive_writer::COFFShortExport;
+    use implib::def::{ModuleDef, ParseOptions};
+
+    for prefix in [true, false] {
+        let def = ModuleDef::parse_with_options(
+            "EXPORTS public=internal @3 DATA == other EXPORTAS _exact@4\nsecond == target",
+            MachineType::I386,
+            ParseOptions::new().add_underscores(prefix),
+        )
+        .unwrap();
+        let mut exports = def.exports.into_iter().map(COFFShortExport::from);
+        let first = exports.next().unwrap();
+        assert_eq!(first.name, if prefix { "_internal" } else { "internal" });
+        assert_eq!(
+            first.ext_name.as_deref(),
+            Some(if prefix { "_public" } else { "public" })
+        );
+        assert_eq!(first.export_as.as_deref(), Some("_exact@4"));
+        assert_eq!(first.import_name, None);
+        assert_eq!(first.ordinal, 3);
+        assert!(first.data);
+        let second = exports.next().unwrap();
+        assert_eq!(second.export_as, None);
+        assert_eq!(second.import_name.as_deref(), Some("target"));
+    }
+}
+
+#[cfg(feature = "msvc")]
+#[test]
 fn quoted_alias_targets() {
     use implib::def::ModuleDef;
 
@@ -263,6 +293,7 @@ _foo=internal @7
 bar @0 NONAME DATA
 local PRIVATE
 public == target
+renamed @9 EXPORTAS exported_name
 constant CONSTANT";
     let imports = [
         Import {
@@ -284,6 +315,14 @@ constant CONSTANT";
             lookup: Lookup::Alias {
                 target: "target",
                 hint: None,
+            },
+        },
+        Import {
+            symbol: "_renamed",
+            kind: ImportKind::Function,
+            lookup: Lookup::Name {
+                name: "exported_name",
+                hint: Some(9),
             },
         },
         Import {
@@ -361,6 +400,17 @@ fn exact_name_does_not_alias_an_ordinal() {
     ImportLibrary::from_imports("demo.dll", MachineType::AMD64, Flavor::Msvc, imports)
         .write_to(&mut out)
         .expect("write colliding imports");
+    let archive = |operator: &str| {
+        let input = format!("LIBRARY demo.dll\nEXPORTS\nfoo @7 NONAME\nbar {operator} foo");
+        let mut parsed = std::io::Cursor::new(Vec::new());
+        ImportLibrary::new(&input, MachineType::AMD64, Flavor::Msvc)
+            .unwrap()
+            .write_to(&mut parsed)
+            .unwrap();
+        parsed
+    };
+    assert!(archive("EXPORTAS") == out);
+    assert!(archive("==") != out);
     let names = b"bar\0demo.dll\0foo\0";
     assert!(
         out.get_ref().windows(names.len()).any(|w| w == names),

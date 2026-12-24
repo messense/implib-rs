@@ -21,6 +21,7 @@ enum TokenKind {
     KwConstant,
     KwData,
     KwExports,
+    KwExportAs,
     KwHeapsize,
     KwLibrary,
     KwName,
@@ -115,6 +116,7 @@ impl<'a> Iterator for Lexer<'a> {
                         "CONSTANT" => TokenKind::KwConstant,
                         "DATA" => TokenKind::KwData,
                         "EXPORTS" => TokenKind::KwExports,
+                        "EXPORTAS" => TokenKind::KwExportAs,
                         "HEAPSIZE" => TokenKind::KwHeapsize,
                         "LIBRARY" => TokenKind::KwLibrary,
                         "NAME" => TokenKind::KwName,
@@ -304,6 +306,22 @@ impl<'a> Parser<'a> {
                 TokenKind::KwPrivate => {
                     private = true;
                 }
+                TokenKind::KwExportAs => {
+                    // LLVM takes the final token literally, even a keyword like DATA.
+                    let target = self.read().value.ok_or_else(|| {
+                        Error::new(ErrorKind::InvalidInput, "expected EXPORTAS target")
+                    })?;
+                    if let Lookup::BySymbol { hint } = lookup {
+                        if !target.is_empty() {
+                            lookup = Lookup::Name {
+                                name: target.to_owned(),
+                                hint,
+                            };
+                            alias_target = None;
+                        }
+                    }
+                    break;
+                }
                 TokenKind::EqualEqual => {
                     let target = self.read_export_target()?;
                     alias_target = Some(target);
@@ -447,6 +465,74 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn export_as() {
+        let def = ModuleDef::parse(
+            r#"EXPORTS
+                renamed EXPORTAS exported_name
+                next @5 DATA == other EXPORTAS "exact name"
+                hidden PRIVATE EXPORTAS secret
+                ordinal @7 NONAME EXPORTAS ignored
+                fallback == alias EXPORTAS ""
+                constant CONSTANT EXPORTAS DATA"#,
+            MachineType::AMD64,
+        )
+        .unwrap();
+        assert_eq!(def.exports.len(), 6);
+        let imports: Vec<_> = def.into_imports().1.collect();
+        assert_eq!(imports.len(), 5);
+        assert_eq!(imports[0].symbol, "renamed");
+        assert_eq!(
+            imports[0].lookup,
+            Lookup::Name {
+                name: "exported_name".into(),
+                hint: None
+            }
+        );
+        assert_eq!(imports[1].symbol, "next");
+        assert_eq!(imports[1].kind, ImportKind::Data);
+        assert_eq!(
+            imports[1].lookup,
+            Lookup::Name {
+                name: "exact name".into(),
+                hint: Some(5)
+            }
+        );
+        assert_eq!(imports[2].lookup, Lookup::Ordinal(7));
+        assert_eq!(
+            imports[3].lookup,
+            Lookup::Alias {
+                target: "alias".into(),
+                hint: None
+            }
+        );
+        assert_eq!(imports[4].kind, ImportKind::Constant { data: false });
+        assert_eq!(
+            imports[4].lookup,
+            Lookup::Name {
+                name: "DATA".into(),
+                hint: None
+            }
+        );
+    }
+
+    #[test]
+    fn export_as_syntax() {
+        for input in [
+            "EXPORTS foo EXPORTAS",
+            "EXPORTS foo EXPORTAS \"oops",
+            "EXPORTS foo EXPORTAS bar DATA",
+        ] {
+            let err = ModuleDef::parse(input, MachineType::AMD64).expect_err(input);
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        let def =
+            ModuleDef::parse("EXPORTS foo \"EXPORTAS\" exportas", MachineType::AMD64).unwrap();
+        assert_eq!(def.exports.len(), 3);
+        assert_eq!(def.exports[1].import.symbol, "EXPORTAS");
+        assert_eq!(def.exports[2].import.symbol, "exportas");
+    }
 
     #[test]
     fn test_export_ordinals() {

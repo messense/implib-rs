@@ -89,7 +89,7 @@ pub struct ShortExport {
     pub import: Import,
     /// The decorated right-hand side of `public = internal`.
     pub internal_name: Option<String>,
-    /// The exact target of `==`, including an explicitly empty string.
+    /// The target of `==`, including an empty string, unless superseded by EXPORTAS.
     pub alias_target: Option<String>,
     pub private: bool,
 }

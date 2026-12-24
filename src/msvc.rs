@@ -49,9 +49,11 @@ impl From<ShortExport> for COFFShortExport {
             coff.ext_name = Some(coff.name);
             coff.name = internal;
         }
-        // Keep the declaration for callers that supply their own name policy.
-        coff.export_as = None;
         coff.import_name = export.alias_target.filter(|name| !name.is_empty());
+        // An alias overrides the implicit DLL spelling of a decorated i386 symbol.
+        if coff.import_name.is_some() {
+            coff.export_as = None;
+        }
         coff.private = export.private;
         coff
     }
