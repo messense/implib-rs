@@ -172,17 +172,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_one(&mut self) -> Result<bool> {
-        let token = self.read();
+        let token = self.read()?;
         match token.kind {
             TokenKind::Eof => return Ok(true),
-            TokenKind::UnterminatedString => {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "unterminated quoted string",
-                ));
-            }
             TokenKind::KwExports => loop {
-                let next = self.read();
+                let next = self.read()?;
                 if next.kind != TokenKind::Identifier {
                     self.stack.push(next);
                     return Ok(false);
@@ -221,7 +215,7 @@ impl<'a> Parser<'a> {
     }
 
     fn read_export_target(&mut self) -> Result<&'a str> {
-        let token = self.read();
+        let token = self.read()?;
         if token.kind != TokenKind::Identifier {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -239,7 +233,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_export(&mut self, name: &str) -> Result<ShortExport> {
-        let token = self.read();
+        let token = self.read()?;
         let internal_name = if token.kind == TokenKind::Equal {
             let target = self.read_export_target()?;
             Some(target)
@@ -259,10 +253,10 @@ impl<'a> Parser<'a> {
         let mut constant = false;
         let mut private = false;
         loop {
-            let token = self.read();
+            let token = self.read()?;
             if let Some(suffix) = token.value.and_then(|s| s.strip_prefix('@')) {
                 let digits = if suffix.is_empty() {
-                    let token = self.read();
+                    let token = self.read()?;
                     let Some(value) = token.value else {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
@@ -283,7 +277,7 @@ impl<'a> Parser<'a> {
                         format!("invalid ordinal {digits}: {error}"),
                     )
                 })?;
-                let token = self.read();
+                let token = self.read()?;
                 let noname = token.kind == TokenKind::KwNoname;
                 if !noname {
                     self.stack.push(token);
@@ -308,7 +302,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::KwExportAs => {
                     // LLVM takes the final token literally, even a keyword like DATA.
-                    let target = self.read().value.ok_or_else(|| {
+                    let target = self.read()?.value.ok_or_else(|| {
                         Error::new(ErrorKind::InvalidInput, "expected EXPORTAS target")
                     })?;
                     if let Lookup::BySymbol { hint } = lookup {
@@ -374,7 +368,7 @@ impl<'a> Parser<'a> {
     // HEAPSIZE/STACKSIZE reserve[,commit]
     fn parse_numbers(&mut self) -> Result<(u64, u64)> {
         let reserve = self.read_as_int()?;
-        let token = self.read();
+        let token = self.read()?;
         if token.kind != TokenKind::Comma {
             self.stack.push(token);
             return Ok((reserve, 0));
@@ -386,16 +380,16 @@ impl<'a> Parser<'a> {
     // NAME outputPath [BASE=address]
     fn parse_name(&mut self) -> Result<(String, u64)> {
         let mut name = String::new();
-        let token = self.read();
+        let token = self.read()?;
         if token.kind == TokenKind::Identifier {
             name = token.unwrap_value().to_string();
         } else {
             self.stack.push(token);
             return Ok((name, 0));
         }
-        let token = self.read();
+        let token = self.read()?;
         if token.kind == TokenKind::KwBase {
-            let token = self.read();
+            let token = self.read()?;
             if token.kind != TokenKind::Equal {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
@@ -412,7 +406,7 @@ impl<'a> Parser<'a> {
 
     // VERSION major[.minor]
     fn parse_version(&mut self) -> Result<(u32, u32)> {
-        let token = self.read();
+        let token = self.read()?;
         if token.kind != TokenKind::Identifier {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -439,16 +433,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn read(&mut self) -> Token<'a> {
+    fn read(&mut self) -> Result<Token<'a>> {
         if let Some(token) = self.stack.pop() {
-            token
-        } else {
-            self.lexer.next().expect("unexpected EOF")
+            return Ok(token);
         }
+        let token = self.lexer.next().expect("unexpected EOF");
+        if token.kind == TokenKind::UnterminatedString {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "unterminated quoted string",
+            ));
+        }
+        Ok(token)
     }
 
     fn read_as_int(&mut self) -> Result<u64> {
-        let token = self.read();
+        let token = self.read()?;
         if token.kind != TokenKind::Identifier {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -519,14 +519,12 @@ mod test {
 
     #[test]
     fn export_as_syntax() {
-        for input in [
-            "EXPORTS foo EXPORTAS",
-            "EXPORTS foo EXPORTAS \"oops",
-            "EXPORTS foo EXPORTAS bar DATA",
-        ] {
-            let err = ModuleDef::parse(input, MachineType::AMD64).expect_err(input);
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        }
+        let missing = ModuleDef::parse("EXPORTS foo EXPORTAS", MachineType::AMD64).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::InvalidInput);
+        assert_eq!(missing.to_string(), "expected EXPORTAS target");
+        let trailing =
+            ModuleDef::parse("EXPORTS foo EXPORTAS bar DATA", MachineType::AMD64).unwrap_err();
+        assert_eq!(trailing.kind(), ErrorKind::InvalidInput);
         let def =
             ModuleDef::parse("EXPORTS foo \"EXPORTAS\" exportas", MachineType::AMD64).unwrap();
         assert_eq!(def.exports.len(), 3);
@@ -566,13 +564,19 @@ mod test {
         assert_eq!(def.import_name, " foo.dll ");
 
         for input in [
+            r#"LIBRARY "foo.dll"#,
+            r#"LIBRARY foo BASE="42"#,
+            r#"VERSION "1.2"#,
             r#"EXPORTS "foo"#,
+            r#"EXPORTS foo = "bar"#,
             r#"EXPORTS foo == "bar"#,
+            "EXPORTS foo EXPORTAS \"bar\nnext_export",
             r#"EXPORTS foo "@7"#,
             r#"EXPORTS foo @ "7"#,
         ] {
             let error = ModuleDef::parse(input, MachineType::AMD64).expect_err(input);
             assert_eq!(error.kind(), ErrorKind::InvalidInput, "{input}: {error}");
+            assert_eq!(error.to_string(), "unterminated quoted string", "{input}");
         }
     }
 
